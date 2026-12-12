@@ -71,14 +71,37 @@ def mem_GB(size: int) -> str:
     return f"{size / (1024**3):.2f} GiB"
 
 
+def _get_cpu_available_memory() -> int:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            mem_free = 0
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+                if line.startswith("MemFree:"):
+                    mem_free = int(line.split()[1]) * 1024
+            if mem_free > 0:
+                return mem_free
+    except OSError:
+        pass
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        return 4 * 1024**3
+
+
 def get_free_memory(device: torch.device) -> int:
+    if device.type == "cpu":
+        return _get_cpu_available_memory()
     return torch.cuda.mem_get_info(device)[0]
 
 
 class GraphRunner:
     def __init__(
         self,
-        stream: torch.cuda.Stream,
+        stream: torch.cuda.Stream | None,
         device: torch.device,
         model: BaseLLMModel,
         attn_backend: BaseAttnBackend,
@@ -89,11 +112,14 @@ class GraphRunner:
         vocab_size: int,
         dummy_req: Req,
     ) -> None:
-        cuda_graph_bs = _determine_cuda_graph_bs(
-            cuda_graph_bs=cuda_graph_bs,
-            cuda_graph_max_bs=cuda_graph_max_bs,
-            free_memory=free_memory,
-        )
+        if device.type == "cpu":
+            cuda_graph_bs = []
+        else:
+            cuda_graph_bs = _determine_cuda_graph_bs(
+                cuda_graph_bs=cuda_graph_bs,
+                cuda_graph_max_bs=cuda_graph_max_bs,
+                free_memory=free_memory,
+            )
         self.attn_backend = attn_backend
         self.max_graph_bs = max(cuda_graph_bs) if cuda_graph_bs else 0
         self.graph_bs_list = sorted(cuda_graph_bs)
@@ -104,7 +130,7 @@ class GraphRunner:
 
     def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
         self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
-        if self.max_graph_bs == 0:
+        if self.device.type == "cpu" or self.max_graph_bs == 0:
             return logger.info_rank0("CUDA graph is disabled.")
 
         self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list)
@@ -147,7 +173,7 @@ class GraphRunner:
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
-        return batch.is_decode and batch.size <= self.max_graph_bs
+        return self.device.type == "cuda" and batch.is_decode and batch.size <= self.max_graph_bs
 
     def replay(self, batch: Batch) -> torch.Tensor:
         assert self.can_use_cuda_graph(batch)
@@ -167,5 +193,6 @@ class GraphRunner:
 
     # NOTE: This must be called before freeing NCCL resources to prevent program hang
     def destroy_cuda_graphs(self) -> None:
-        del self.graph_map
+        if hasattr(self, "graph_map"):
+            del self.graph_map
         gc.collect()

@@ -20,6 +20,7 @@ Mini-SGLang is a compact implementation of [SGLang](https://github.com/sgl-proje
   - **Overlap Scheduling**: Hides CPU scheduling overhead with GPU computation.
   - **Tensor Parallelism**: Scales inference across multiple GPUs.
   - **Optimized Kernels**: Integrates **FlashAttention** and **FlashInfer** for maximum efficiency.
+  - **CPU Inference**: Supports pure-PyTorch CPU execution (`--device cpu` / `device="cpu"`) for Dense models (Llama / Qwen2 / Qwen3) with Prefill, Decode, Chunked Prefill, and Radix Cache (`tp_size=1`).
   - ...
 
 ## 🚀 Quick Start
@@ -129,12 +130,39 @@ Once the server is running, you can send requests using standard tools like `cur
 Chat with your model directly in the terminal by adding the `--shell` flag.
 
 ```bash
-python -m minisgl --model "Qwen/Qwen3-0.6B" --shell
+python -m minisgl --model "openbmb/MiniCPM5-2B" --shell --model-source modelscope
 ```
 
 ![shell-example](https://lmsys.org/images/blog/minisgl/shell.png)
 
 You can also use `/reset` to clear the chat history.
+
+### 5. CPU Inference
+
+Mini-SGLang now supports pure-PyTorch CPU inference for Dense models (Llama / Qwen2 / Qwen3, single-process `tp_size=1`). Pass `--device cpu` (or leave `--device auto` on CPU-only machines):
+
+```bash
+# Online serving on CPU
+python -m minisgl --model "Qwen/Qwen3-0.6B" --device cpu --dtype bfloat16
+
+# Interactive shell on CPU
+python -m minisgl --model "openbmb/MiniCPM5-2B" --device cpu --shell --model-source modelscope
+```
+
+Or use the offline Python API:
+
+```python
+import torch
+from minisgl.core import SamplingParams
+from minisgl.llm import LLM
+
+llm = LLM(model_path="Qwen/Qwen3-0.6B", device="cpu", dtype=torch.bfloat16)
+outputs = llm.generate(["The capital of France is"], SamplingParams(temperature=0.0, max_tokens=32))
+print(outputs[0]["text"])
+llm.shutdown()
+```
+
+> **Note**: In CPU mode, CUDA Graph is automatically disabled, the `cpu` attention backend is auto-selected, and KV cache allocation is safely capped at 4 GiB by default (adjustable via `--num-pages`).
 
 ## Benchmark
 

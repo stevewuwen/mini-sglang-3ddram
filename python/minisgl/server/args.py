@@ -84,6 +84,14 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--device",
+        type=str,
+        default=ServerArgs.device,
+        choices=["auto", "cuda", "cpu"],
+        help="Device to run inference on ('auto', 'cuda', or 'cpu').",
+    )
+
+    parser.add_argument(
         "--tensor-parallel-size",
         "--tp-size",
         type=int,

@@ -23,20 +23,26 @@ logger = init_logger(__name__)
 class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
-    copy_done_event: torch.cuda.Event
+    copy_done_event: torch.cuda.Event | None = None
 
 
 class Engine:
     def __init__(self, config: EngineConfig):
-        assert not torch.cuda.is_initialized()
+        device_type = config.resolved_device
+        if device_type == "cuda":
+            assert not torch.cuda.is_initialized()
         set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
         _adjust_config(config)
 
-        self.device = torch.device(f"cuda:{config.tp_info.rank}")
-        torch.cuda.set_device(self.device)
         torch.manual_seed(42)
-        self.stream = torch.cuda.Stream()
-        torch.cuda.set_stream(self.stream)
+        if config.device == "cpu":
+            self.device = torch.device("cpu")
+            self.stream: torch.cuda.Stream | None = None
+        else:
+            self.device = torch.device(f"cuda:{config.tp_info.rank}")
+            torch.cuda.set_device(self.device)
+            self.stream = torch.cuda.Stream()
+            torch.cuda.set_stream(self.stream)
         self.dtype = config.dtype
         self.ctx = Context(config.page_size)
         set_global_ctx(self.ctx)
@@ -157,8 +163,18 @@ class Engine:
         )
         num_pages = config.num_page_override
         if num_pages is None:
-            model_memory = old_free_memory - new_free_memory
-            available_memory = int(config.memory_ratio * old_free_memory) - model_memory
+            if self.device.type == "cpu":
+                cpu_kv_budget_cap = 4 * 1024**3  # 4 GiB safety cap on CPU
+                raw_budget = int(config.memory_ratio * new_free_memory)
+                available_memory = min(raw_budget, cpu_kv_budget_cap)
+                logger.info_rank0(
+                    f"CPU KV cache budget: {mem_GB(available_memory)} "
+                    f"(capped at {mem_GB(cpu_kv_budget_cap)} from {mem_GB(new_free_memory)} available; "
+                    f"use --num-pages to adjust)"
+                )
+            else:
+                model_memory = old_free_memory - new_free_memory
+                available_memory = int(config.memory_ratio * old_free_memory) - model_memory
             num_pages = available_memory // cache_per_page
 
         assert num_pages > 1, "Not enough memory for KV cache, try reducing --num-pages"
@@ -169,6 +185,10 @@ class Engine:
 
     def _sync_get_memory(self) -> Tuple[int, int]:
         """Get the min and max free memory across TP ranks."""
+        if self.device.type == "cpu":
+            free_memory = get_free_memory(self.device)
+            return free_memory, free_memory
+
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(self.device)
@@ -189,7 +209,8 @@ class Engine:
         return min_free_memory, max_free_memory
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
-        assert torch.cuda.current_stream() == self.stream
+        if self.device.type == "cuda":
+            assert torch.cuda.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
             if self.graph_runner.can_use_cuda_graph(batch):
                 logits = self.graph_runner.replay(batch)
@@ -200,6 +221,9 @@ class Engine:
             req.complete_one()
 
         next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
+        if self.device.type == "cpu":
+            return ForwardOutput(next_tokens_gpu, next_tokens_gpu, None)
+
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
@@ -218,6 +242,20 @@ def _align_up_32(num: int) -> int:
 def _adjust_config(config: EngineConfig):
     def override(attr: str, value: Any):  # this is dangerous, use with caution
         object.__setattr__(config, attr, value)
+
+    resolved_device = config.resolved_device
+    if config.device != resolved_device:
+        override("device", resolved_device)
+        logger.info_rank0(f"Auto-selected device: {config.device}")
+
+    if config.device == "cpu":
+        assert config.tp_info.size == 1, "CPU mode currently only supports tp_size == 1"
+        if config.attention_backend == "auto":
+            override("attention_backend", "cpu")
+            logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
+        override("cuda_graph_max_bs", 0)
+        override("cuda_graph_bs", [])
+        return
 
     if config.attention_backend == "auto":
         backend = "trtllm" if is_sm100_supported() else ("fa,fi" if is_sm90_supported() else "fi")

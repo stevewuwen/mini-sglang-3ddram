@@ -55,9 +55,9 @@ def find_printable_text(text: str):
 class DecodeStatus:
     decoded_ids: List[int]
     decoded_str: str
-    read_offset: int  # length of read ids
-    surr_offset: int  # length of surr ids
-    sent_offset: int  # length of sent out string
+    read_offset: int  # length of read ids 已确认token的下标，可能存在部分token id已经在decoded_ids里面，但是没有被确定
+    surr_offset: int  # length of surr ids 上下文窗口的起始下标，肯定小于read_offset
+    sent_offset: int  # length of sent out string 已发送str的长度
 
 
 class DetokenizeManager:
@@ -80,6 +80,7 @@ class DetokenizeManager:
                     sent_offset=0,
                 )
             s = self.decode_map[msg.uid]
+            # TODO 谁把我的msg.finished改成True了
             if not (msg.finished and msg.next_token == self.eos_token_id):
                 s.decoded_ids.append(msg.next_token)
             read_ids.append(s.decoded_ids[s.surr_offset :])

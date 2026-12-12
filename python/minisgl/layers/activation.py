@@ -7,12 +7,32 @@ if TYPE_CHECKING:
 
 
 def silu_and_mul(x: torch.Tensor, out: torch.Tensor | None = None):
+    if x.is_cpu:
+        import torch.nn.functional as F
+
+        gate, up = x.chunk(2, dim=-1)
+        res = F.silu(gate) * up
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
     from flashinfer import silu_and_mul
 
     return silu_and_mul(x, out=out)
 
 
 def gelu_and_mul(x: torch.Tensor, out: torch.Tensor | None = None):
+    if x.is_cpu:
+        import torch.nn.functional as F
+
+        gate, up = x.chunk(2, dim=-1)
+        res = F.gelu(gate, approximate="tanh") * up
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
     from flashinfer import gelu_and_mul
 
     return gelu_and_mul(x, out=out)

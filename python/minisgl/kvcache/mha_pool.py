@@ -45,6 +45,15 @@ class MHAKVCache(BaseKVCachePool):
     def store_kv(
         self, k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, layer_id: int
     ) -> None:
+        if self._device.type == "cpu":
+            num_slots = self._storage_shape[0]
+            k_cache = self._k_buffer[layer_id].view(num_slots, -1)
+            v_cache = self._v_buffer[layer_id].view(num_slots, -1)
+            idx = out_loc.long()
+            k_cache[idx] = k.reshape(k.shape[0], -1)
+            v_cache[idx] = v.reshape(v.shape[0], -1)
+            return
+
         from minisgl.kernel import store_cache
 
         store_cache(

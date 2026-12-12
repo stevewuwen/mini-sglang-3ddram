@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, List
 
 import torch
-from minisgl.utils import is_sm90_supported, nvtx_annotate
+from minisgl.utils import is_sm90_supported, nvtx_annotate, should_pin_memory
 
 if TYPE_CHECKING:
     from minisgl.core import Batch
@@ -18,7 +18,66 @@ class BatchSamplingArgs:
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    return torch.tensor(data, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
+    pin = should_pin_memory(device)
+    return torch.tensor(data, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
+
+
+def _sample_cpu(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor | int | None,
+    top_p: torch.Tensor | float | None,
+) -> torch.Tensor:
+    bs, vocab_size = logits.shape
+    if bs == 0:
+        return torch.empty(0, dtype=torch.long, device=logits.device)
+
+    logits_fp32 = logits.float()
+    temps = temperatures.to(dtype=torch.float32, device=logits.device).view(-1, 1)
+    if temps.shape[0] == 1 and bs > 1:
+        temps = temps.expand(bs, 1)
+    shifted = logits_fp32 - logits_fp32.max(dim=-1, keepdim=True).values
+    probs = torch.softmax(shifted / temps, dim=-1)
+
+    if top_k is None and top_p is None:
+        return torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+    sorted_probs, sorted_indices = torch.sort(probs, dim=-1, descending=True)
+    filtered_probs = sorted_probs
+
+    if top_k is not None:
+        if isinstance(top_k, int):
+            k_tensor = torch.full((bs, 1), top_k, dtype=torch.long, device=logits.device)
+        else:
+            k_tensor = top_k.to(dtype=torch.long, device=logits.device).view(bs, 1)
+        k_tensor = torch.where(k_tensor <= 0, vocab_size, k_tensor).clamp(min=1, max=vocab_size)
+        ranks = torch.arange(vocab_size, device=logits.device).unsqueeze(0)
+        filtered_probs = filtered_probs.masked_fill(ranks >= k_tensor, 0.0)
+
+    if top_p is not None:
+        if isinstance(top_p, (int, float)):
+            p_tensor = torch.full((bs, 1), float(top_p), dtype=torch.float32, device=logits.device)
+        else:
+            p_tensor = top_p.to(dtype=torch.float32, device=logits.device).view(bs, 1)
+        row_sum = filtered_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        norm_probs = filtered_probs / row_sum
+        cum_probs = torch.cumsum(norm_probs, dim=-1)
+        # Keep the smallest prefix whose cumulative probability reaches top_p (always keep rank 0)
+        p_mask = (cum_probs - norm_probs) < p_tensor
+        p_mask[:, 0] = True
+        filtered_probs = filtered_probs.masked_fill(~p_mask, 0.0)
+
+    row_sum = filtered_probs.sum(dim=-1, keepdim=True)
+    # Guard against numerical underflow so multinomial always receives valid distributions
+    zero_rows = row_sum.squeeze(-1) <= 0
+    if zero_rows.any():
+        filtered_probs = filtered_probs.clone()
+        filtered_probs[zero_rows, 0] = 1.0
+        row_sum = filtered_probs.sum(dim=-1, keepdim=True)
+    filtered_probs = filtered_probs / row_sum
+
+    sampled_sorted_idx = torch.multinomial(filtered_probs, num_samples=1)
+    return sorted_indices.gather(-1, sampled_sorted_idx).squeeze(-1)
 
 
 def sample_impl(
@@ -27,6 +86,9 @@ def sample_impl(
     top_k: torch.Tensor | int | None,
     top_p: torch.Tensor | float | None,
 ) -> torch.Tensor:
+    if logits.is_cpu:
+        return _sample_cpu(logits, temperatures, top_k, top_p)
+
     import flashinfer.sampling as sampling
 
     probs = sampling.softmax(logits, temperatures, enable_pdl=is_sm90_supported())
@@ -69,7 +131,6 @@ class Sampler:
 
     @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
-        with torch.cuda.nvtx.range("Sampler"):
-            if args.temperatures is None:  # greedy sampling
-                return torch.argmax(logits, dim=-1)
-            return sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)
+        if args.temperatures is None:  # greedy sampling
+            return torch.argmax(logits, dim=-1)
+        return sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)

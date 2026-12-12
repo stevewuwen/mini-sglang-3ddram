@@ -20,10 +20,30 @@ def torch_dtype(dtype: torch.dtype):
         torch.set_default_dtype(old_dtype)
 
 
+def should_pin_memory(device: torch.device) -> bool:
+    return device.type == "cuda"
+
+
+def copy_to_device(src: torch.Tensor, dst: torch.Tensor) -> None:
+    if should_pin_memory(dst.device):
+        dst.copy_(src.pin_memory(), non_blocking=True)
+    else:
+        dst.copy_(src)
+
+
 def nvtx_annotate(name: str, layer_id_field: str | None = None):
-    import torch.cuda.nvtx as nvtx
+    try:
+        import torch
+
+        has_nvtx = torch.cuda.is_available() and hasattr(torch.cuda, "nvtx")
+        nvtx = torch.cuda.nvtx if has_nvtx else None
+    except Exception:
+        nvtx = None
 
     def decorator(fn):
+        if nvtx is None:
+            return fn
+
         @functools.wraps(fn)
         def wrapper(self, *args, **kwargs):
             display_name = name

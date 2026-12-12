@@ -18,6 +18,7 @@ class EngineConfig:
     tp_info: DistributedInfo
     dtype: torch.dtype
     max_running_req: int = 256
+    device: str = "auto"
     attention_backend: str = "auto"
     moe_backend: str = "auto"
     cuda_graph_bs: List[int] | None = None
@@ -49,6 +50,16 @@ class EngineConfig:
     @property
     def max_forward_len(self) -> int:
         return self.max_seq_len
+
+    @property
+    def resolved_device(self) -> str:
+        if self.device == "auto":
+            return "cuda" if torch.cuda.is_available() else "cpu"
+        if self.device not in ("cuda", "cpu"):
+            raise ValueError(
+                f"Unsupported device: {self.device!r}. Expected 'auto', 'cuda', or 'cpu'."
+            )
+        return self.device
 
     @property
     def distributed_addr(self) -> str:

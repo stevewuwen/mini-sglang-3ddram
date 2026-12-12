@@ -9,6 +9,38 @@ import torch
 from .base import StateLessOP
 
 
+@functools.cache
+def _get_flashinfer_rope():
+    from flashinfer import apply_rope_with_cos_sin_cache_inplace
+
+    return apply_rope_with_cos_sin_cache_inplace
+
+
+def _apply_rope_cpu_inplace(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    head_size: int,
+    cos_sin_cache: torch.Tensor,
+) -> None:
+    """Apply NeoX-style rotary embedding in-place on CPU (matches FlashInfer `is_neox=True`)."""
+    num_tokens = positions.shape[0]
+    if num_tokens == 0:
+        return
+    half_dim = head_size // 2
+    cos_sin = cos_sin_cache[positions.long()].to(torch.float32)
+    cos = cos_sin[:, :half_dim].unsqueeze(1)  # [num_tokens, 1, head_size // 2]
+    sin = cos_sin[:, half_dim:].unsqueeze(1)  # [num_tokens, 1, head_size // 2]
+
+    for x in (query, key):
+        orig_dtype = x.dtype
+        x_3d = x.reshape(num_tokens, -1, head_size).to(torch.float32)
+        x1 = x_3d[..., :half_dim]
+        x2 = x_3d[..., half_dim:]
+        rotated = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+        x.copy_(rotated.to(orig_dtype).reshape(x.shape))
+
+
 class RotaryEmbedding(StateLessOP):
     def __init__(
         self,
@@ -32,17 +64,23 @@ class RotaryEmbedding(StateLessOP):
         self._cos_sin_cache = torch.cat((cos, sin), dim=-1)
         assert self.head_size in [64, 128, 256, 512]
 
-        from flashinfer import apply_rope_with_cos_sin_cache_inplace
-
-        self.apply_rope_with_cos_sin_cache_inplace = apply_rope_with_cos_sin_cache_inplace
-
     def forward(
         self,
         positions: torch.Tensor,
         query: torch.Tensor,
         key: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        self.apply_rope_with_cos_sin_cache_inplace(
+        if query.is_cpu:
+            _apply_rope_cpu_inplace(
+                positions=positions,
+                query=query,
+                key=key,
+                head_size=self.head_size,
+                cos_sin_cache=self._cos_sin_cache,
+            )
+            return query, key
+
+        _get_flashinfer_rope()(
             positions=positions,
             query=query,
             key=key,
