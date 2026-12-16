@@ -87,8 +87,8 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         "--device",
         type=str,
         default=ServerArgs.device,
-        choices=["auto", "cuda", "cpu"],
-        help="Device to run inference on ('auto', 'cuda', or 'cpu').",
+        choices=["auto", "cuda", "zixia", "cpu"],
+        help="Device to run inference on ('auto', 'cuda', 'zixia', or 'cpu').",
     )
 
     parser.add_argument(
@@ -259,7 +259,14 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     if (dtype_str := kwargs["dtype"]) == "auto":
         from minisgl.utils import cached_load_hf_config
 
-        dtype_str = cached_load_hf_config(kwargs["model_path"]).dtype
+        hf_cfg = cached_load_hf_config(kwargs["model_path"])
+        # transformers>=4.56 exposes `.dtype`, while older versions (e.g. 4.52.4 in Zixia SDK)
+        # expose `.torch_dtype`.
+        dtype_str = (
+            getattr(hf_cfg, "dtype", None)
+            or getattr(hf_cfg, "torch_dtype", None)
+            or "float16"
+        )
 
     DTYPE_MAP = {
         "float16": torch.float16,

@@ -104,12 +104,12 @@ class RMSNorm(BaseOP):
         self.weight = torch.empty(size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cpu:
+        if not x.is_cuda:
             return _rmsnorm_cpu(x, self.weight, self.eps)
         return _get_flashinfer_rmsnorm()(x, self.weight, self.eps)
 
     def forward_inplace(self, x: torch.Tensor) -> None:
-        if x.is_cpu:
+        if not x.is_cuda:
             _rmsnorm_cpu(x, self.weight, self.eps, out=x)
             return
         _get_flashinfer_rmsnorm()(x, self.weight, self.eps, out=x)
@@ -123,7 +123,7 @@ class RMSNormFused(BaseOP):
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        if x.is_cpu:
+        if not x.is_cuda:
             if residual is None:
                 return _rmsnorm_cpu(x, self.weight, self.eps), x
             _fused_add_rmsnorm_cpu(x, residual, self.weight, self.eps)

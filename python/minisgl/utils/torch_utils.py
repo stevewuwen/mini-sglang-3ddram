@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import torch
@@ -20,7 +20,45 @@ def torch_dtype(dtype: torch.dtype):
         torch.set_default_dtype(old_dtype)
 
 
+def is_zixia_available() -> bool:
+    import torch
+
+    zixia = getattr(torch, "zixia", None)
+    return zixia is not None and bool(zixia.is_available())
+
+
+def get_device_module(device: torch.device | str) -> Any | None:
+    import torch
+
+    dev_type = device.split(":")[0] if isinstance(device, str) else device.type
+    if dev_type == "cuda":
+        return torch.cuda
+    if dev_type == "zixia":
+        return getattr(torch, "zixia", None)
+    return None
+
+
+def device_synchronize(device: torch.device) -> None:
+    dev_mod = get_device_module(device)
+    if dev_mod is not None:
+        dev_mod.synchronize(device)
+
+
+def device_empty_cache(device: torch.device) -> None:
+    dev_mod = get_device_module(device)
+    if dev_mod is not None and hasattr(dev_mod, "empty_cache"):
+        dev_mod.empty_cache()
+
+
+def device_reset_peak_memory_stats(device: torch.device) -> None:
+    dev_mod = get_device_module(device)
+    if dev_mod is not None and hasattr(dev_mod, "reset_peak_memory_stats"):
+        dev_mod.reset_peak_memory_stats(device)
+
+
 def should_pin_memory(device: torch.device) -> bool:
+    # Phase 1 keeps pinned host staging enabled only on CUDA; Zixia uses safe
+    # synchronous copies to avoid PrivateUse1 pin_memory mismatches on USE_CUDA=0 builds.
     return device.type == "cuda"
 
 

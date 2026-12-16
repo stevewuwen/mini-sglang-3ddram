@@ -31,8 +31,10 @@ class VocabParallelEmbedding(BaseOP):
 
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.weight.is_cpu:
-            assert self.tp_size == 1, "CPU VocabParallelEmbedding only supports tp_size == 1"
+        if not self.weight.is_cuda:
+            assert self.tp_size == 1, (
+                f"Non-CUDA ({self.weight.device.type}) VocabParallelEmbedding currently only supports tp_size == 1"
+            )
             return F.embedding(x.long(), self.weight)
 
         from minisgl.kernel import indexing

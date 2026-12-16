@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import gc
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List
 
 import torch
 from minisgl.core import Batch, Req, get_global_ctx
 from minisgl.distributed import get_tp_info
-from minisgl.utils import init_logger
+from minisgl.utils import get_device_module, init_logger
 from tqdm import tqdm
 
 if TYPE_CHECKING:
@@ -95,13 +95,16 @@ def _get_cpu_available_memory() -> int:
 def get_free_memory(device: torch.device) -> int:
     if device.type == "cpu":
         return _get_cpu_available_memory()
-    return torch.cuda.mem_get_info(device)[0]
+    dev_mod = get_device_module(device)
+    if dev_mod is None or not hasattr(dev_mod, "mem_get_info"):
+        raise RuntimeError(f"mem_get_info is not available for device {device!r}")
+    return int(dev_mod.mem_get_info(device)[0])
 
 
 class GraphRunner:
     def __init__(
         self,
-        stream: torch.cuda.Stream | None,
+        stream: Any | None,
         device: torch.device,
         model: BaseLLMModel,
         attn_backend: BaseAttnBackend,
@@ -112,7 +115,7 @@ class GraphRunner:
         vocab_size: int,
         dummy_req: Req,
     ) -> None:
-        if device.type == "cpu":
+        if device.type != "cuda":
             cuda_graph_bs = []
         else:
             cuda_graph_bs = _determine_cuda_graph_bs(
@@ -130,7 +133,7 @@ class GraphRunner:
 
     def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
         self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
-        if self.device.type == "cpu" or self.max_graph_bs == 0:
+        if self.device.type != "cuda" or self.max_graph_bs == 0:
             return logger.info_rank0("CUDA graph is disabled.")
 
         self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list)

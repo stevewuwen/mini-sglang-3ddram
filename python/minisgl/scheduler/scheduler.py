@@ -13,7 +13,7 @@ from minisgl.message import (
     ExitMsg,
     UserMsg,
 )
-from minisgl.utils import init_logger, load_tokenizer, should_pin_memory
+from minisgl.utils import device_synchronize, init_logger, load_tokenizer, should_pin_memory
 
 from .cache import CacheManager
 from .config import SchedulerConfig
@@ -123,7 +123,7 @@ class Scheduler(SchedulerIOMixin):
 
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
-        if self.device.type == "cpu":
+        if self.device.type in ("cpu", "zixia"):
             while True:
                 self.normal_loop()
         elif ENV.DISABLE_OVERLAP_SCHEDULING:
@@ -138,8 +138,7 @@ class Scheduler(SchedulerIOMixin):
                 data = self.overlap_loop(data)
 
     def shutdown(self) -> None:
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        device_synchronize(self.device)
         self.sync_all_ranks()
         self.engine.shutdown()
 

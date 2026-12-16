@@ -47,6 +47,13 @@ def create_cpu_backend(config: ModelConfig):
     return CPUAttentionBackend(config)
 
 
+@SUPPORTED_ATTENTION_BACKENDS.register("torch_native")
+def create_torch_native_backend(config: ModelConfig):
+    from .cpu import TorchNativeAttentionBackend
+
+    return TorchNativeAttentionBackend(config)
+
+
 def validate_attn_backend(backend: str, allow_auto: bool = True):
     if backend != "auto":
         required_backends = backend.split(",") if "," in backend else [backend]

@@ -45,7 +45,7 @@ class MHAKVCache(BaseKVCachePool):
     def store_kv(
         self, k: torch.Tensor, v: torch.Tensor, out_loc: torch.Tensor, layer_id: int
     ) -> None:
-        if self._device.type == "cpu":
+        if self._device.type != "cuda":
             num_slots = self._storage_shape[0]
             k_cache = self._k_buffer[layer_id].view(num_slots, -1)
             v_cache = self._v_buffer[layer_id].view(num_slots, -1)

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, List
 
 import torch
 from minisgl.distributed import DistributedInfo
-from minisgl.utils import cached_load_hf_config
+from minisgl.utils import cached_load_hf_config, is_zixia_available
 
 if TYPE_CHECKING:
     from minisgl.models import ModelConfig
@@ -54,10 +54,15 @@ class EngineConfig:
     @property
     def resolved_device(self) -> str:
         if self.device == "auto":
-            return "cuda" if torch.cuda.is_available() else "cpu"
-        if self.device not in ("cuda", "cpu"):
+            if torch.cuda.is_available():
+                return "cuda"
+            if is_zixia_available():
+                return "zixia"
+            return "cpu"
+        if self.device not in ("cuda", "zixia", "cpu"):
             raise ValueError(
-                f"Unsupported device: {self.device!r}. Expected 'auto', 'cuda', or 'cpu'."
+                f"Unsupported device: {self.device!r}. "
+                "Expected 'auto', 'cuda', 'zixia', or 'cpu'."
             )
         return self.device
 

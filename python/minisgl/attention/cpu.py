@@ -20,7 +20,9 @@ class CPUMetadata(BaseAttnMetadata):
     token_page_table: torch.Tensor
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
-        return self.cu_seqlens_q[1 : 1 + bs] - 1
+        indices = self.cu_seqlens_q[1 : 1 + bs] - 1
+        target_device = self.token_page_table.device
+        return indices.to(target_device) if indices.device != target_device else indices
 
 
 def paged_attention_varlen_torch(
@@ -32,7 +34,7 @@ def paged_attention_varlen_torch(
     cu_seqlens_q: torch.Tensor,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """Pure PyTorch varlen paged causal attention for CPU inference.
+    """Pure PyTorch varlen paged causal attention for CPU and torch_native accelerator backends.
 
     Supports:
       - Non-contiguous `q` of shape `[total_q, H_q, D]` (e.g. from `qkv.split`).
@@ -40,8 +42,9 @@ def paged_attention_varlen_torch(
       - Variable-length prefill, decode, chunked prefill, prefix cache hit, mixed batches,
         and empty padding requests (`q_len == 0` or `k_len == 0`).
       - Bottom-right aligned causal masking for `1 < q_len < k_len`.
-      - MHA, GQA, and MQA via `F.scaled_dot_product_attention(..., enable_gqa=...)`.
-      - `float32` and `bfloat16`.
+      - MHA, GQA, and MQA via `F.scaled_dot_product_attention` (explicit KV head expansion
+        for PrivateUse1 devices such as `zixia` where SDPA `enable_gqa=True` may be unsupported).
+      - `float32`, `bfloat16`, and `float16`.
     """
     assert q.ndim == 3, f"Expected 3D query tensor [total_q, H_q, D], got shape {tuple(q.shape)}"
     assert k_cache.ndim in (3, 4), f"Expected 3D or 4D k_cache, got {k_cache.ndim}D"
@@ -86,6 +89,13 @@ def paged_attention_varlen_torch(
         v_i = v_flat.index_select(0, slot_ids).transpose(0, 1).unsqueeze(0)
         q_i = q[q_start:q_end].transpose(0, 1).unsqueeze(0)
 
+        sdpa_enable_gqa = enable_gqa
+        if enable_gqa and q.device.type == "zixia":
+            repeat_factor = num_qo_heads // num_kv_heads
+            k_i = k_i.repeat_interleave(repeat_factor, dim=1)
+            v_i = v_i.repeat_interleave(repeat_factor, dim=1)
+            sdpa_enable_gqa = False
+
         if q_len == 1:
             attn_mask = None
             is_causal = False
@@ -105,7 +115,7 @@ def paged_attention_varlen_torch(
             attn_mask=attn_mask,
             is_causal=is_causal,
             scale=scale,
-            enable_gqa=enable_gqa,
+            enable_gqa=sdpa_enable_gqa,
         )
         out[q_start:q_end] = o_i.squeeze(0).transpose(0, 1)
 
@@ -135,7 +145,7 @@ class CPUAttentionBackend(BaseAttnBackend):
                 [page_table[req.table_idx, :max_seqlen_k] for req in reqs]
             )
         else:
-            token_page_table = torch.empty((0, 0), dtype=torch.int32, device="cpu")
+            token_page_table = torch.empty((0, 0), dtype=torch.int32, device=page_table.device)
 
         batch.attn_metadata = CPUMetadata(
             cu_seqlens_q=cu_seqlens_q,
@@ -167,3 +177,16 @@ class CPUAttentionBackend(BaseAttnBackend):
 
     def prepare_for_replay(self, batch: Batch) -> None:
         raise NotImplementedError("CUDA Graph is not supported on CPU")
+
+
+class TorchNativeAttentionBackend(CPUAttentionBackend):
+    """Device-agnostic pure-PyTorch paged attention backend (e.g. Zixia Phase 1 MVP)."""
+
+    def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
+        raise NotImplementedError("CUDA Graph is not supported on TorchNativeAttentionBackend")
+
+    def prepare_for_capture(self, batch: Batch) -> None:
+        raise NotImplementedError("CUDA Graph is not supported on TorchNativeAttentionBackend")
+
+    def prepare_for_replay(self, batch: Batch) -> None:
+        raise NotImplementedError("CUDA Graph is not supported on TorchNativeAttentionBackend")
