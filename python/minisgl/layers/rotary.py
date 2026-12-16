@@ -70,7 +70,7 @@ class RotaryEmbedding(StateLessOP):
         query: torch.Tensor,
         key: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        if query.is_cpu:
+        if not query.is_cuda:
             _apply_rope_cpu_inplace(
                 positions=positions,
                 query=query,

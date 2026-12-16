@@ -7,7 +7,7 @@ if TYPE_CHECKING:
 
 
 def silu_and_mul(x: torch.Tensor, out: torch.Tensor | None = None):
-    if x.is_cpu:
+    if not x.is_cuda:
         import torch.nn.functional as F
 
         gate, up = x.chunk(2, dim=-1)
@@ -23,7 +23,7 @@ def silu_and_mul(x: torch.Tensor, out: torch.Tensor | None = None):
 
 
 def gelu_and_mul(x: torch.Tensor, out: torch.Tensor | None = None):
-    if x.is_cpu:
+    if not x.is_cuda:
         import torch.nn.functional as F
 
         gate, up = x.chunk(2, dim=-1)

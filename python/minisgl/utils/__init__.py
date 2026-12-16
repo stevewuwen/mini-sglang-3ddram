@@ -11,7 +11,17 @@ from .mp import (
     ZmqSubQueue,
 )
 from .registry import Registry
-from .torch_utils import copy_to_device, nvtx_annotate, should_pin_memory, torch_dtype
+from .torch_utils import (
+    copy_to_device,
+    device_empty_cache,
+    device_reset_peak_memory_stats,
+    device_synchronize,
+    get_device_module,
+    is_zixia_available,
+    nvtx_annotate,
+    should_pin_memory,
+    torch_dtype,
+)
 
 __all__ = [
     "cached_load_hf_config",
@@ -30,6 +40,11 @@ __all__ = [
     "Unset",
     "torch_dtype",
     "nvtx_annotate",
+    "is_zixia_available",
+    "get_device_module",
+    "device_synchronize",
+    "device_empty_cache",
+    "device_reset_peak_memory_stats",
     "should_pin_memory",
     "copy_to_device",
     "Registry",

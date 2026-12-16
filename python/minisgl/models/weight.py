@@ -83,11 +83,18 @@ def load_weight(model_path: str, device: torch.device) -> Iterator[Tuple[str, to
     files = [f for f in files if not f.endswith("consolidated.safetensors")] or files
     tp_info = get_tp_info()
 
+    # safetensors' Rust loader does not recognize PrivateUse1 devices such as `zixia:0`.
+    # Stage reads, sharding, and merges on CPU before transferring the final tensor.
+    open_device = "cpu" if device.type == "zixia" else str(device)
+
+    def _to_device(t: torch.Tensor) -> torch.Tensor:
+        return t.to(device) if t.device != device else t
+
     # Buffer for merge groups: merged_key -> {slot: tensor}
     merge_buf: Dict[str, Dict[str, torch.Tensor]] = {}
     expert_buf: Dict[str, Dict[int, torch.Tensor]] = {}
     for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
-        with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+        with safetensors.safe_open(file, framework="pt", device=open_device) as f:
             for name in f.keys():
                 # Strip multimodal wrapper prefix, skip vision/projector weights
                 if name.startswith(("vision_tower.", "multi_modal_projector.")):
@@ -116,9 +123,9 @@ def load_weight(model_path: str, device: torch.device) -> Iterator[Tuple[str, to
                         continue
                     experts = [slots[idx] for idx in range(config.num_experts)]
                     del expert_buf[packed_key]
-                    yield packed_key, torch.stack(experts, dim=0)
+                    yield packed_key, _to_device(torch.stack(experts, dim=0))
                 else:  # Normal dense model
-                    yield out[0], out[1]
+                    yield out[0], _to_device(out[1])
 
     assert not merge_buf, f"Incomplete merge groups in checkpoint: {list(merge_buf.keys())}"
     assert not expert_buf, f"Incomplete expert tensors in checkpoint: {list(expert_buf.keys())}"

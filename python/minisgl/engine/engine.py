@@ -11,7 +11,17 @@ from minisgl.kvcache import create_kvcache_pool
 from minisgl.layers import set_rope_device
 from minisgl.models import create_model, load_weight
 from minisgl.moe import create_moe_backend
-from minisgl.utils import div_even, init_logger, is_sm90_supported, is_sm100_supported, torch_dtype
+from minisgl.utils import (
+    device_empty_cache,
+    device_reset_peak_memory_stats,
+    device_synchronize,
+    div_even,
+    get_device_module,
+    init_logger,
+    is_sm90_supported,
+    is_sm100_supported,
+    torch_dtype,
+)
 
 from .config import EngineConfig
 from .graph import GraphRunner, get_free_memory, mem_GB
@@ -23,7 +33,7 @@ logger = init_logger(__name__)
 class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
-    copy_done_event: torch.cuda.Event | None = None
+    copy_done_event: Any | None = None
 
 
 class Engine:
@@ -37,7 +47,15 @@ class Engine:
         torch.manual_seed(42)
         if config.device == "cpu":
             self.device = torch.device("cpu")
-            self.stream: torch.cuda.Stream | None = None
+            self.stream: Any | None = None
+        elif config.device == "zixia":
+            dev_mod = get_device_module("zixia")
+            if dev_mod is None or not dev_mod.is_available():
+                raise RuntimeError("Zixia device requested, but torch.zixia is not available.")
+            self.device = torch.device(f"zixia:{config.tp_info.rank}")
+            dev_mod.set_device(self.device)
+            self.stream = dev_mod.Stream(device=self.device)
+            dev_mod.set_stream(self.stream)
         else:
             self.device = torch.device(f"cuda:{config.tp_info.rank}")
             torch.cuda.set_device(self.device)
@@ -131,8 +149,9 @@ class Engine:
             )
             enable_pynccl_distributed(config.tp_info, tp_cpu_group, max_bytes)
         else:
+            dist_backend = "zccl" if config.device == "zixia" else "nccl"
             torch.distributed.init_process_group(
-                backend="nccl",
+                backend=dist_backend,
                 rank=config.tp_info.rank,
                 world_size=config.tp_info.size,
                 timeout=timedelta(seconds=config.distributed_timeout),
@@ -144,6 +163,11 @@ class Engine:
 
     def _load_weight_state_dict(self, config: EngineConfig) -> Dict[str, torch.Tensor]:
         if config.use_dummy_weight:
+            if self.device.type == "zixia":
+                return {
+                    k: torch.randn(v.shape, dtype=v.dtype, device="cpu").to(self.device)
+                    for k, v in self.model.state_dict().items()
+                }
             return {
                 k: torch.randn_like(v, device=self.device)
                 for k, v in self.model.state_dict().items()
@@ -189,9 +213,9 @@ class Engine:
             free_memory = get_free_memory(self.device)
             return free_memory, free_memory
 
-        torch.cuda.synchronize(self.device)
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(self.device)
+        device_synchronize(self.device)
+        device_empty_cache(self.device)
+        device_reset_peak_memory_stats(self.device)
         free_memory = get_free_memory(self.device)
         free_mem_tensor = torch.tensor([free_memory, -free_memory], device="cpu", dtype=torch.int64)
         torch.distributed.all_reduce(
@@ -209,8 +233,8 @@ class Engine:
         return min_free_memory, max_free_memory
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
-        if self.device.type == "cuda":
-            assert torch.cuda.current_stream() == self.stream
+        if self.stream is not None and (dev_mod := get_device_module(self.device)) is not None:
+            assert dev_mod.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
             if self.graph_runner.can_use_cuda_graph(batch):
                 logits = self.graph_runner.replay(batch)
@@ -223,6 +247,10 @@ class Engine:
         next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
         if self.device.type == "cpu":
             return ForwardOutput(next_tokens_gpu, next_tokens_gpu, None)
+        if self.device.type == "zixia":
+            # Phase 1: synchronous D2H copy avoids PrivateUse1 cross-stream event races on FPGA.
+            next_tokens_cpu = next_tokens_gpu.to("cpu")
+            return ForwardOutput(next_tokens_gpu, next_tokens_cpu, None)
 
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
@@ -253,6 +281,19 @@ def _adjust_config(config: EngineConfig):
         if config.attention_backend == "auto":
             override("attention_backend", "cpu")
             logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
+        override("cuda_graph_max_bs", 0)
+        override("cuda_graph_bs", [])
+        return
+
+    if config.device == "zixia":
+        assert config.tp_info.size == 1, (
+            "Zixia Phase 1 currently only supports tp_size == 1 "
+            "(enable ZCCL backend in Phase 2 for TP > 1)"
+        )
+        if config.attention_backend == "auto":
+            override("attention_backend", "torch_native")
+            logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
+        override("use_pynccl", False)
         override("cuda_graph_max_bs", 0)
         override("cuda_graph_bs", [])
         return

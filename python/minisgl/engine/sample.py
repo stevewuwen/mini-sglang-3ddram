@@ -86,7 +86,7 @@ def sample_impl(
     top_k: torch.Tensor | int | None,
     top_p: torch.Tensor | float | None,
 ) -> torch.Tensor:
-    if logits.is_cpu:
+    if not logits.is_cuda:
         return _sample_cpu(logits, temperatures, top_k, top_p)
 
     import flashinfer.sampling as sampling
