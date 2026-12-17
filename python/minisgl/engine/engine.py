@@ -52,9 +52,19 @@ class Engine:
             dev_mod = get_device_module("zixia")
             if dev_mod is None or not dev_mod.is_available():
                 raise RuntimeError("Zixia device requested, but torch.zixia is not available.")
+            # torch_zixia.set_device() does not trigger _lazy_init(); call init() explicitly
+            # first so C++ runtime/allocator state is initialized before set_device/kernels.
+            if hasattr(dev_mod, "init"):
+                dev_mod.init()
             self.device = torch.device(f"zixia:{config.tp_info.rank}")
             dev_mod.set_device(self.device)
-            self.stream = dev_mod.Stream(device=self.device)
+            # Keep ATen ops on the default stream so they stay strictly ordered with zxcompute
+            # kernels (e.g. matmul_kernel.cu launches on stream=nullptr).
+            self.stream = (
+                dev_mod.default_stream(self.device)
+                if hasattr(dev_mod, "default_stream")
+                else dev_mod.Stream(device=self.device)
+            )
             dev_mod.set_stream(self.stream)
         else:
             self.device = torch.device(f"cuda:{config.tp_info.rank}")
@@ -259,6 +269,8 @@ class Engine:
 
     def shutdown(self) -> None:
         self.graph_runner.destroy_cuda_graphs()
+        device_synchronize(self.device)
+        device_empty_cache(self.device)
         torch.distributed.destroy_process_group()
         destroy_distributed()
 

@@ -103,9 +103,20 @@ def paged_attention_varlen_torch(
             attn_mask = None
             is_causal = True
         else:
-            q_pos = torch.arange(q_len, device=q.device).unsqueeze(1)
-            k_pos = torch.arange(k_len, device=q.device).unsqueeze(0)
-            attn_mask = k_pos <= (q_pos + (k_len - q_len))
+            q_pos = torch.arange(q_len, device="cpu").unsqueeze(1)
+            k_pos = torch.arange(k_len, device="cpu").unsqueeze(0)
+            causal_bool = k_pos <= (q_pos + (k_len - q_len))
+            if q.device.type == "zixia":
+                # Avoid zxcompute's PlanCache dangling `mask_ptr` bug in mha_run.cu / attention.cu
+                # (which caches the first call's temporary attn_mask pointer without updating it on
+                # PlanCache hits, triggering MMU page faults after cache reuse / empty_cache).
+                scores = torch.matmul(q_i.float(), k_i.float().transpose(-2, -1)) * scale
+                add_mask = torch.where(causal_bool, 0.0, float("-inf")).to(q.device)
+                attn_probs = torch.softmax(scores + add_mask, dim=-1)
+                o_i = torch.matmul(attn_probs, v_i.float()).to(q.dtype)
+                out[q_start:q_end] = o_i.squeeze(0).transpose(0, 1)
+                continue
+            attn_mask = causal_bool.to(q.device)
             is_causal = False
 
         o_i = F.scaled_dot_product_attention(

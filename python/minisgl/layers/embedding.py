@@ -9,6 +9,7 @@ from minisgl.distributed import DistributedCommunicator, get_tp_info
 from minisgl.utils import div_ceil, nvtx_annotate
 
 from .base import BaseOP
+from .linear import linear_forward
 
 
 class VocabParallelEmbedding(BaseOP):
@@ -97,11 +98,11 @@ class ParallelLMHead(VocabParallelEmbedding):
         bs = batch.size
         if batch.is_prefill:
             indices = batch.attn_metadata.get_last_indices(bs)
-            x = x[indices].contiguous()
+            x = x[indices.long()].contiguous()
             del indices
 
         module = self.tied_embedding or self
-        logits = F.linear(x, module.weight, self.bias)
+        logits = linear_forward(x, module.weight, self.bias)
         if self.tp_size == 1:
             return logits
         input_shape = logits.shape

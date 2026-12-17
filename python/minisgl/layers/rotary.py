@@ -53,15 +53,34 @@ class RotaryEmbedding(StateLessOP):
         super().__init__()
         self.head_size = head_size
         assert rotary_dim == head_size
-        inv_freq = 1.0 / (base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim))
-        if post_process is not None:
-            inv_freq = post_process(inv_freq)
-        t = torch.arange(max_position_embeddings, dtype=torch.float)
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos()
-        sin = freqs.sin()
-        # buffer, so don't load/save
-        self._cos_sin_cache = torch.cat((cos, sin), dim=-1)
+        target_device = torch.empty(0).device
+        if target_device.type not in ("cpu", "meta"):
+            # Build the cos/sin table on CPU and transfer once to avoid slow/unsupported
+            # pow/einsum/trig init kernels on accelerators such as Zixia CMODEL/FPGA.
+            with torch.device("cpu"):
+                inv_freq = 1.0 / (
+                    base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim)
+                )
+                if post_process is not None:
+                    inv_freq = post_process(inv_freq)
+                t = torch.arange(max_position_embeddings, dtype=torch.float)
+                freqs = torch.einsum("i,j -> ij", t, inv_freq)
+                cos = freqs.cos()
+                sin = freqs.sin()
+                cache_cpu = torch.cat((cos, sin), dim=-1)
+            self._cos_sin_cache = cache_cpu.to(target_device)
+        else:
+            inv_freq = 1.0 / (
+                base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim)
+            )
+            if post_process is not None:
+                inv_freq = post_process(inv_freq)
+            t = torch.arange(max_position_embeddings, dtype=torch.float)
+            freqs = torch.einsum("i,j -> ij", t, inv_freq)
+            cos = freqs.cos()
+            sin = freqs.sin()
+            # buffer, so don't load/save
+            self._cos_sin_cache = torch.cat((cos, sin), dim=-1)
         assert self.head_size in [64, 128, 256, 512]
 
     def forward(
@@ -157,7 +176,9 @@ _ROPE_DEVICE: torch.device | None = None
 
 def set_rope_device(device: torch.device):
     global _ROPE_DEVICE
-    _ROPE_DEVICE = device
+    if _ROPE_DEVICE != device:
+        _ROPE_DEVICE = device
+        get_rope.cache_clear()
 
 
 @functools.cache

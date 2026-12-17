@@ -51,7 +51,6 @@ def _create_tiny_llama_dir(root: str, include_safetensors: bool = False) -> str:
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
-    from transformers import PreTrainedTokenizerFast
 
     model_dir = Path(root) / "tiny-llama-zixia"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -77,14 +76,31 @@ def _create_tiny_llama_dir(root: str, include_safetensors: bool = False) -> str:
 
     tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
     tok.pre_tokenizer = Whitespace()
-    fast_tok = PreTrainedTokenizerFast(
-        tokenizer_object=tok,
-        bos_token="<bos>",
-        eos_token="<eos>",
-        unk_token="<unk>",
-        pad_token="<pad>",
-    )
-    fast_tok.save_pretrained(str(model_dir))
+    try:
+        from transformers import PreTrainedTokenizerFast
+
+        fast_tok = PreTrainedTokenizerFast(
+            tokenizer_object=tok,
+            bos_token="<bos>",
+            eos_token="<eos>",
+            unk_token="<unk>",
+            pad_token="<pad>",
+        )
+        fast_tok.save_pretrained(str(model_dir))
+    except ImportError:
+        tok.save(str(model_dir / "tokenizer.json"))
+        tok_cfg = {
+            "bos_token": "<bos>",
+            "eos_token": "<eos>",
+            "unk_token": "<unk>",
+            "pad_token": "<pad>",
+            "bos_token_id": vocab["<bos>"],
+            "eos_token_id": vocab["<eos>"],
+            "pad_token_id": vocab["<pad>"],
+        }
+        (model_dir / "tokenizer_config.json").write_text(
+            json.dumps(tok_cfg, indent=2), encoding="utf-8"
+        )
 
     config = {
         "architectures": ["LlamaForCausalLM"],

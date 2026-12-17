@@ -54,8 +54,8 @@ def _rmsnorm_cpu(
           最后再 `.to(x.dtype)` 转回原始 dtype。
     """
     x_f = x.float()
-    rms_inv = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
-    t = (x * rms_inv * weight.float()).to(dtype=x.dtype)
+    rms_inv = torch.rsqrt((x_f * x_f).mean(dim=-1, keepdim=True) + eps)
+    t = (x_f * rms_inv * weight.float()).to(dtype=x.dtype)
     if out is not None:
         out.copy_(t)
         return out
@@ -95,7 +95,32 @@ def _fused_add_rmsnorm_cpu(
     h_f = x.float() + residual.float()
     weight = weight.float()
     residual.copy_((h_f).to(residual.dtype))
-    x.copy_((h_f * torch.rsqrt(h_f.pow(2).mean(dim=-1, keepdim=True) + eps) * weight).to(x.dtype))
+    x.copy_((h_f * torch.rsqrt((h_f * h_f).mean(dim=-1, keepdim=True) + eps) * weight).to(x.dtype))
+
+
+def _get_zixia_rmsnorm(x: torch.Tensor):
+    if x.device.type == "zixia" and x.dtype in (torch.float16, torch.bfloat16):
+        zixia_ops = getattr(torch.ops, "zixia", None)
+        if zixia_ops is not None:
+            return getattr(zixia_ops, "rms_norm", None)
+    return None
+
+
+def _rmsnorm_zixia(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    zixia_rms = _get_zixia_rmsnorm(x)
+    if zixia_rms is None:
+        return _rmsnorm_cpu(x, weight, eps, out=out)
+    # zxcompute rms_norm requires contiguous input (ignores non-contiguous strides on 3D QK-norm views).
+    res = zixia_rms(x.contiguous(), weight.contiguous(), eps)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 class RMSNorm(BaseOP):
@@ -104,11 +129,16 @@ class RMSNorm(BaseOP):
         self.weight = torch.empty(size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type == "zixia":
+            return _rmsnorm_zixia(x, self.weight, self.eps)
         if not x.is_cuda:
             return _rmsnorm_cpu(x, self.weight, self.eps)
         return _get_flashinfer_rmsnorm()(x, self.weight, self.eps)
 
     def forward_inplace(self, x: torch.Tensor) -> None:
+        if x.device.type == "zixia":
+            _rmsnorm_zixia(x, self.weight, self.eps, out=x)
+            return
         if not x.is_cuda:
             _rmsnorm_cpu(x, self.weight, self.eps, out=x)
             return
@@ -123,6 +153,14 @@ class RMSNormFused(BaseOP):
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if x.device.type == "zixia" and _get_zixia_rmsnorm(x) is not None:
+            if residual is None:
+                return _rmsnorm_zixia(x, self.weight, self.eps), x
+            h = (x.float() + residual.float()).to(residual.dtype)
+            residual.copy_(h)
+            _rmsnorm_zixia(h, self.weight, self.eps, out=x)
+            return x, residual
+
         if not x.is_cuda:
             if residual is None:
                 return _rmsnorm_cpu(x, self.weight, self.eps), x

@@ -4,10 +4,10 @@
 
 ## 0. 强制安全与环境约束（AI Agent 必读）
 
-> **在执行任何远程命令前，必须严格遵守以下红线约束：**
+> **在执行任何远程或容器内命令前，必须严格遵守以下红线约束：**
 > 1. **离线无外网环境**：宿主机与容器均处于离线内网，**禁止**执行 `pip install`、`apt update/install`、`git fetch/pull` 公网仓库、`curl`/`wget` 外部 URL 等依赖公网的操作。
 > 2. **FPGA 硬件需提前预约，默认严格只读**：除非用户明确告知已预约硬件并授权运行，否则**严禁**执行任何会编译、烧录、加载/卸载驱动（`insmod`/`rmmod`）、读写寄存器、启动推理服务或调用加速卡的命令/脚本（含 `python run.py`、`sglang.launch_server`、`pytest`、`zx-smi`、`torch.zixia.*` 初始化等）。只读调研期间仅允许使用 `ls`、`cat`、`head`/`tail`/`sed`、`find`、`grep`、`git status/log/diff/rev-parse`、`df`、`free`、`which`、`--version` 等无副作用命令。
-> 3. **多用户共享宿主机，严禁碰其他容器**：宿主机运行着多名开发者的容器（如 `gsl-dev`、`han-dev`、`jz-dev`、`wangchen-dev` 等），**仅允许访问 `lsw-dev` 容器**。
+> 3. **多用户共享宿主机，严禁碰其他容器**：宿主机运行着多名开发者的容器（如 `gsl-dev`、`han-dev`、`jz-dev`、`wangchen-dev` 等）；通过宿主机接入时，**仅允许访问 `lsw-dev` 容器**。
 > 4. **特权容器高风险提示**：`lsw-dev` 以 `Privileged=true` 启动且宿主机已加载 `zxgpu.ko`（`/dev/zxgpu` 权限为 `0777`），任何错误操作均可能直接影响共享 FPGA 硬件。
 > 5. **磁盘空间已彻底写满告警**（2026-12-16 实测现状）：
 >    - `/root/code`（`/dev/nvme0n1p5`）：1.4T 已用 1.3T，**仅余 ~11 GiB（100%）**；
@@ -16,38 +16,88 @@
 
 ---
 
-## 1. 连接拓扑与认证信息
+## 1. 三环境识别与连接拓扑
 
-当前本地机器已通过端口转发将远程 FPGA 宿主机 SSH 端口映射至本机 `127.0.0.1:7001`（若连接失败，先在本地执行 `ss -tlnp | grep 7001` 确认隧道存活）：
+当前开发流程可能运行在 **3 种不同环境** 中，**第一步必须先执行 `whoami` 判定当前所处环境**，再选择对应的接入与命令执行方式。
+
+### 1.1 环境判定速查表
+
+| 当前用户 (`whoami`) | 所处位置 | 宿主机 SSH 方式 | 宿主机认证信息 | 进入 `lsw-dev` 容器方式 |
+|---|---|---|---|---|
+| **`wenjun`** | 本地/跳板开发机（通过本地端口转发隧道接入） | `ssh -p 7001 ubuser@127.0.0.1` | 用户 `ubuser` / 密码 `ubuser` | SSH 到宿主机后 `sudo docker exec lsw-dev ...` |
+| **`lintern007`** | 同内网开发机（可直连宿主机） | `ssh ubuser@192.168.200.106`（默认端口 `22`） | 用户 `ubuser` / 密码 `ubuser`（与 `wenjun` 相同） | SSH 到宿主机后 `sudo docker exec lsw-dev ...` |
+| **`root`** | **已位于 FPGA 目标容器 `lsw-dev` 内部** | **无需 SSH** | 无需认证（已是容器 `root`） | **无需 `docker exec`**，直接本地执行命令即可 |
+
+> **说明**：
+> - `wenjun` 环境依赖本地 `7001` 端口转发隧道，若连接失败先在本地执行 `ss -tlnp | grep 7001` 确认隧道存活。
+> - `lintern007` 环境与 FPGA 宿主机处于同一内网，直接连接 `192.168.200.106:22`，无需端口转发。
+> - `root` 环境下建议先执行 `hostname && test -f /.dockerenv && test -d /root/code/zixia && echo OK` 二次核验确实处于 `lsw-dev` 容器内（hostname 为 `lsw_dev`）。
+
+### 1.2 连接拓扑与认证信息
 
 ```text
-本地终端 / AI Agent
-  └── SSH (127.0.0.1:7001, 密码认证)
-        └── 宿主机: XH410G-106-B0 (Ubuntu, Linux 5.15.0-119-generic x86_64)
-              • 用户: ubuser / 密码: ubuser (属于 sudo 组，不属于 docker 组)
-              • 已加载驱动: zxgpu.ko -> /dev/zxgpu (/dev/smi_ctrl 当前未启用)
-              └── sudo docker exec lsw-dev (目标开发容器)
-                    • 镜像: harbor.local/develop/compiler_dev:v1.5-pytorch2.7.1
-                    • 容器内用户: root，默认工作目录: /root，Ubuntu 22.04.5 LTS
-                    • 挂载映射:
-                        宿主机 /mnt/NT00197/code -> 容器 /root/code
-                        宿主机 /data/model       -> 容器 /root/model
+[环境 A] wenjun     ── SSH -p 7001 ubuser@127.0.0.1 (端口转发) ──┐
+                                                                 ▼
+[环境 B] lintern007 ── SSH ubuser@192.168.200.106   (内网直连) ──┴──┐
+                                                                    │
+  宿主机: XH410G-106-B0 (192.168.200.106) ◄─────────────────────────┘
+    • OS: Ubuntu, Linux 5.15.0-119-generic x86_64
+    • 用户: ubuser / 密码: ubuser (属于 sudo 组，不属于 docker 组)
+    • 已加载驱动: zxgpu.ko -> /dev/zxgpu (/dev/smi_ctrl 当前未启用)
+    │
+    └── sudo docker exec lsw-dev ──┐
+                                   ▼
+  [环境 C] root (已在容器内) ──────┴──► 目标容器: lsw-dev (Ubuntu 22.04.5 LTS)
+                                          • 镜像: harbor.local/develop/compiler_dev:v1.5-pytorch2.7.1
+                                          • 容器内用户: root，默认工作目录: /root
+                                          • 挂载映射:
+                                              宿主机 /mnt/NT00197/code -> 容器 /root/code
+                                              宿主机 /data/model       -> 容器 /root/model
 ```
 
 ---
 
-## 2. 非交互式 SSH 连接规范（AI Agent 推荐方案）
+## 2. 分环境执行与非交互式连接规范（AI Agent 推荐方案）
 
-### 2.1 背景说明
-- 本地环境**未安装 `sshpass` 和 `expect`**，且未配置到 `ubuser@127.0.0.1:7001` 的免密 SSH 公钥。
-- 本地 OpenSSH 版本为 **8.9p1**，原生支持 `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`，**无需任何第三方依赖**即可实现稳定、无 TTY 阻塞的非交互式认证。
-- `ubuser` 不在 `docker` 组，所有 `docker` 命令须加 `sudo`；非交互式下使用 `echo ubuser | sudo -S -p '' docker ...`（`-p ''` 可抑制 stderr 输出 `[sudo] password for ubuser:` 污染结果）。
+### 2.1 `root` 环境：容器内直接执行（免 SSH / 免 `docker exec`）
 
-### 2.2 方案一：建立 SSH ControlMaster 复用连接（推荐，高频只读命令速度极快）
-
-适用于需要连续执行多条只读探索命令的场景（只需认证一次，用完务必 `-O exit` 关闭）：
+当 `whoami` 返回 `root` 时，当前终端 / AI Agent **本身就在 `lsw-dev` FPGA 容器内**，切勿再套用 `ssh` 或 `sudo docker exec`：
 
 ```bash
+# 1. 快速确认确实位于 lsw-dev 容器内
+whoami && hostname && ls -d /root/code/zixia /root/model
+
+# 2. 直接执行本地只读命令（严格遵守第 0 节安全约束）
+ls -la /root/code
+/root/.conda/envs/dev/bin/python --version
+```
+
+> **提示**：即使已在容器内，AI Agent 以非交互式子 shell 执行命令时仍可能未加载 `/root/.bashrc`；只读查包请直接调用 `/root/.conda/envs/dev/bin/python`，需运行/编译时按第 4.2 节显式 `source` 环境。
+
+### 2.2 `wenjun` / `lintern007` 环境：非交互式 SSH 背景说明
+
+`wenjun` 与 `lintern007` 接入 FPGA 容器的流程完全一致，**唯一区别仅在于 SSH 目标地址与端口**：
+- `wenjun`：`-p 7001 ubuser@127.0.0.1`
+- `lintern007`：`ubuser@192.168.200.106`
+
+共性前提与注意事项：
+- 两套环境均**未安装 `sshpass` 和 `expect`**，且未配置到宿主机 `ubuser` 的免密 SSH 公钥。
+- 本地 OpenSSH 版本均 ≥ 8.4（`wenjun` 为 `8.9p1`，`lintern007` 为 `9.6p1`），原生支持 `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`，**无需任何第三方依赖**即可实现稳定、无 TTY 阻塞的非交互式密码认证。
+- 宿主机 `ubuser`（密码均为 `ubuser`）不在 `docker` 组，所有 `docker` 命令须加 `sudo`；非交互式下使用 `echo ubuser | sudo -S -p '' docker ...`（`-p ''` 可抑制 stderr 输出 `[sudo] password for ubuser:` 污染结果）。
+
+### 2.3 方案一：建立 SSH ControlMaster 复用连接（推荐，高频只读命令速度极快）
+
+适用于 `wenjun` / `lintern007` 需要连续执行多条只读探索命令的场景（只需认证一次，用完务必 `-O exit` 关闭）：
+
+```bash
+# 0. 按当前用户自动匹配 SSH 目标参数（root 环境请直接使用 2.1 节，跳过此处）
+case "$(whoami)" in
+  wenjun)     SSH_TARGET=(-p 7001 ubuser@127.0.0.1) ;;
+  lintern007) SSH_TARGET=(ubuser@192.168.200.106) ;;
+  *)          echo "当前用户为 $(whoami)：root 请直接本地执行，其他用户请核对目标地址" >&2 ;;
+esac
+CTRL_SOCK="/tmp/ssh_fpga_mux_$(whoami)"
+
 # 1. 创建一次性 ASKPASS 脚本并建立后台复用连接（空闲 600 秒自动过期）
 ASKPASS=$(mktemp)
 trap 'rm -f "$ASKPASS"' EXIT
@@ -60,12 +110,12 @@ SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
   -o PreferredAuthentications=password \
   -o PubkeyAuthentication=no \
   -o ControlMaster=auto \
-  -o ControlPath=/tmp/ssh_fpga_mux \
+  -o ControlPath="$CTRL_SOCK" \
   -o ControlPersist=600 \
-  -p 7001 ubuser@127.0.0.1
+  "${SSH_TARGET[@]}"
 
 # 2. 复用通道：先确认 lsw-dev 容器状态（若已 Up，无需执行 docker start）
-ssh -S /tmp/ssh_fpga_mux -p 7001 ubuser@127.0.0.1 \
+ssh -S "$CTRL_SOCK" "${SSH_TARGET[@]}" \
   "echo ubuser | sudo -S -p '' docker ps -a --filter name=^/lsw-dev\$ --format '{{.Names}}\t{{.Status}}'"
 
 # 3. 复用通道：在 lsw-dev 容器内执行非交互式只读命令
@@ -75,18 +125,27 @@ B64=$(base64 -w0 <<'EOF'
 ls -la /root/code
 EOF
 )
-ssh -S /tmp/ssh_fpga_mux -p 7001 ubuser@127.0.0.1 \
+ssh -S "$CTRL_SOCK" "${SSH_TARGET[@]}" \
   "echo ubuser | sudo -S -p '' docker exec lsw-dev bash -c 'echo $B64 | base64 -d | bash'"
 
 # 4. 任务完成后关闭复用连接
-ssh -S /tmp/ssh_fpga_mux -O exit -p 7001 ubuser@127.0.0.1
+ssh -S "$CTRL_SOCK" -O exit "${SSH_TARGET[@]}"
 ```
 
-### 2.3 方案二：单条非交互式命令执行模板
+> **AI Agent 跨命令会话提示**：如果工具的每次命令调用都是独立的 Shell 会话（环境变量不会跨次保留），后续复用步骤只需直接写明对应的 socket 与目标即可：
+> - `wenjun`：`ssh -S /tmp/ssh_fpga_mux_wenjun -p 7001 ubuser@127.0.0.1 "..."`
+> - `lintern007`：`ssh -S /tmp/ssh_fpga_mux_lintern007 ubuser@192.168.200.106 "..."`
 
-适用于偶发单次查询：
+### 2.4 方案二：单条非交互式命令执行模板
+
+适用于 `wenjun` / `lintern007` 偶发单次查询：
 
 ```bash
+case "$(whoami)" in
+  wenjun)     SSH_TARGET=(-p 7001 ubuser@127.0.0.1) ;;
+  lintern007) SSH_TARGET=(ubuser@192.168.200.106) ;;
+esac
+
 ASKPASS=$(mktemp); trap 'rm -f "$ASKPASS"' EXIT
 printf '#!/bin/sh\necho ubuser\n' > "$ASKPASS"; chmod 700 "$ASKPASS"
 
@@ -94,17 +153,21 @@ SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
   ssh -o StrictHostKeyChecking=accept-new \
       -o PreferredAuthentications=password \
       -o PubkeyAuthentication=no \
-      -p 7001 ubuser@127.0.0.1 \
+      "${SSH_TARGET[@]}" \
   "echo ubuser | sudo -S -p '' docker exec lsw-dev bash -c 'ls -la /root/code'"
 ```
 
-### 2.4 人类开发者交互式登录参考（保留原始流程）
+### 2.5 人类开发者交互式登录参考
 
 ```bash
-# 1. 登录宿主机（密码: ubuser）
+# ── 步骤 1：根据当前所在环境登录宿主机（密码均为: ubuser）──
+# [wenjun 环境]
 ssh ubuser@127.0.0.1 -p 7001
+# [lintern007 环境]
+ssh ubuser@192.168.200.106
+# [root 环境] 已在 lsw-dev 容器内部，跳过所有登录步骤，直接操作即可
 
-# 2. 切 root 并确认容器状态（仅在 Exited 时才执行 docker start）
+# ── 步骤 2（wenjun / lintern007 登录后）：切 root 并进入 lsw-dev 容器 ──
 sudo su                          # 密码: ubuser
 docker ps -a --filter name=lsw-dev
 # docker start lsw-dev           # 若状态不是 Up 再启动
@@ -115,14 +178,16 @@ docker exec -it lsw-dev bash
 
 ## 3. 常见连接与环境踩坑点（Pitfalls）
 
-| 踩坑现象 | 根因 | 正确处理方式 |
-|---|---|---|
-| `the input device is not a TTY` | 非交互式 SSH 中沿用了 `docker exec -it` | 非交互式执行改用 **`docker exec lsw-dev bash -c ...`** 或配合 heredoc 使用 **`docker exec -i lsw-dev bash -s`**（去掉 `-t`） |
-| `docker: permission denied` | `ubuser` 不在 `docker` 用户组 | 必须使用 `echo ubuser \| sudo -S -p '' docker ...` |
-| 容器内 `python3` 版本不对或找不到 `zxcc` / `torch_zixia` | 非交互式 `docker exec ... bash -c` **不会加载 `/root/.bashrc`**，默认命中系统 `/usr/bin/python3`（3.12.3）而非 Conda `dev`（3.12.7），且未设置 `ZIXIA_PATH`/`LD_LIBRARY_PATH`/`PYTHONPATH` | 只读查包可直接调用 `/root/.conda/envs/dev/bin/python` 或 `/root/.conda/envs/dev/bin/pip`；**仅在预约并授权执行任务时**显式 `source` 环境（见第 4 节） |
-| `rg: command not found` / `tree: command not found` | 容器内未安装 `ripgrep`、`tree`、`tmux`、`clang` | 代码搜索改用 **`grep -rn`**（结合 `--include` / `--exclude-dir`），目录浏览改用 **`find <dir> -maxdepth N`** |
-| 多层引号转义错乱（`awk` / `$()` 报错） | `local -> ssh -> sudo -> docker exec -> bash -c` 嵌套过多 | 优先使用 `docker exec -i lsw-dev bash -s <<'EOF' ... EOF` 单引号 heredoc 彻底规避转义问题 |
-| `Connection refused` on `127.0.0.1:7001` | 本地 SSH 端口转发隧道中断 | 本地运行 `ss -tlnp \| grep 7001` 检查监听状态并通知用户重建隧道 |
+| 踩坑现象 | 适用环境 | 根因 | 正确处理方式 |
+|---|---|---|---|
+| 在 `root` 下误执行 `ssh` / `docker exec` 报错 | `root` | 未先执行 `whoami` 识别环境，套用了宿主机远程模板 | 执行前先查 `whoami`；若为 `root` 且 `hostname` 为 `lsw_dev`，已在容器内直接本地执行即可 |
+| `the input device is not a TTY` | `wenjun` / `lintern007` | 非交互式 SSH 中沿用了 `docker exec -it` | 去掉 `-t`，改用 **`docker exec lsw-dev bash -c ...`**；多行脚本配合第 2.3 节的 base64 编码方案 |
+| `docker: permission denied` | `wenjun` / `lintern007` | `ubuser` 不在 `docker` 用户组 | 必须使用 `echo ubuser \| sudo -S -p '' docker ...` |
+| `sudo -S` 下 heredoc 失效或 `$()` / `awk` 引号转义错乱 | `wenjun` / `lintern007` | `echo ubuser \| sudo -S` 占满 stdin 导致 `docker exec -i` 读不到 heredoc，且 `ssh -> sudo -> docker exec -> bash -c` 多层嵌套易转义出错 | 统一使用第 2.3 节的 **本地 `base64 -w0 <<'EOF'` 编码 + 容器内 `base64 -d \| bash`** 彻底规避 stdin 冲突与转义问题 |
+| `Connection refused` on `127.0.0.1:7001` | `wenjun` | 本地 SSH 端口转发隧道中断 | 本地运行 `ss -tlnp \| grep 7001` 检查监听状态并通知用户重建隧道 |
+| 连接 `192.168.200.106:22` 超时或被拒 | `lintern007` | 内网路由/防火墙异常、沙箱禁网或宿主机离线 | 确认当前命令具有内网访问权限，并用 `nc -zv -w 3 192.168.200.106 22` 排查连通性 |
+| 容器内 `python3` 版本不对或找不到 `zxcc` / `torch_zixia` | 全部环境 | 非交互式 `docker exec ... bash -c` 或非交互式子 shell **均不会加载 `/root/.bashrc`**，默认命中系统 `/usr/bin/python3`（3.12.3）而非 Conda `dev`（3.12.7），且未设置 `ZIXIA_PATH`/`LD_LIBRARY_PATH`/`PYTHONPATH` | 只读查包可直接调用 `/root/.conda/envs/dev/bin/python` 或 `/root/.conda/envs/dev/bin/pip`；**仅在预约并授权执行任务时**显式 `source` 环境（见第 4.2 节） |
+| `rg: command not found` / `tree: command not found` | 全部环境 | 容器内未安装 `ripgrep`、`tree`、`tmux`、`clang` | 代码搜索改用 **`grep -rn`**（结合 `--include` / `--exclude-dir`），目录浏览改用 **`find <dir> -maxdepth N`** |
 
 ---
 
@@ -174,7 +239,7 @@ export PYTHONPATH=${PYTHONPATH:-}:/root/code/sglang/python:/root/code/sglang/sgl
 ## 5. 环境硬件规格与可用基础工具清单
 
 ### 5.1 系统与硬件概览（实测只读信息）
-- **宿主机**：`XH410G-106-B0`，Linux `5.15.0-119-generic` x86_64，32 vCPU，121 GiB RAM，32 GiB Swap；宿主机 Python `3.10.12`。
+- **宿主机**：`XH410G-106-B0`（内网 IP `192.168.200.106`），Linux `5.15.0-119-generic` x86_64，32 vCPU，121 GiB RAM，32 GiB Swap；宿主机 Python `3.10.12`。
 - **容器 OS**：Ubuntu `22.04.5 LTS`（hostname `lsw_dev`）。
 - **加速器设备节点**：宿主机存在 `/dev/zxgpu`（`zxgpu.ko` 已加载），**不存在 `/dev/smi_ctrl`**（因 `smi_ctrl=0`）。历史真机日志显示设备可用显存约 **63.71 GiB**。
 

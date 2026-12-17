@@ -1,7 +1,10 @@
 from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Any, Dict
-from transformers import PretrainedConfig
+from typing import TYPE_CHECKING, Any, Dict
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 
 @dataclass(frozen=True)

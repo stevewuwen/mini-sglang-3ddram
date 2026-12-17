@@ -1,11 +1,37 @@
 from __future__ import annotations
 
 import functools
+import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import torch
+
+
+def _ensure_zixia_imported() -> Any | None:
+    import torch
+
+    zixia = getattr(torch, "zixia", None)
+    if zixia is not None:
+        return zixia
+
+    # On shared CMODEL servers, libvsiGPGPU.so writes temporary .spv/.so files into TMPDIR
+    # (defaulting to /tmp). Use a private per-user temp directory when TMPDIR is unset to
+    # prevent filename/permission collisions with other users' stale cache files in /tmp.
+    if os.environ.get("PLATFORM_TYPE", "").upper() == "CMODEL" and not os.environ.get("TMPDIR"):
+        cmodel_tmp = os.path.join(os.path.expanduser("~"), ".cache", "zixia_cmodel_tmp")
+        try:
+            os.makedirs(cmodel_tmp, exist_ok=True)
+            os.environ["TMPDIR"] = cmodel_tmp
+        except OSError:
+            pass
+
+    try:
+        import torch_zixia  # noqa: F401
+    except ImportError:
+        return None
+    return getattr(torch, "zixia", None)
 
 
 @contextmanager
@@ -21,9 +47,7 @@ def torch_dtype(dtype: torch.dtype):
 
 
 def is_zixia_available() -> bool:
-    import torch
-
-    zixia = getattr(torch, "zixia", None)
+    zixia = _ensure_zixia_imported()
     return zixia is not None and bool(zixia.is_available())
 
 
@@ -34,7 +58,7 @@ def get_device_module(device: torch.device | str) -> Any | None:
     if dev_type == "cuda":
         return torch.cuda
     if dev_type == "zixia":
-        return getattr(torch, "zixia", None)
+        return _ensure_zixia_imported()
     return None
 
 

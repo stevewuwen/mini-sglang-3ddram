@@ -86,6 +86,18 @@ def sample_impl(
     top_k: torch.Tensor | int | None,
     top_p: torch.Tensor | float | None,
 ) -> torch.Tensor:
+    if logits.device.type == "zixia":
+        # Avoid slow/unstable WarpMergeSort & multinomial kernels on Zixia CMODEL/FPGA
+        # by running FP32 top-k/top-p sampling on host CPU for the small [bs, vocab] tensor.
+        orig_device = logits.device
+        sampled_cpu = _sample_cpu(
+            logits.to("cpu"),
+            temperatures.to("cpu"),
+            top_k.to("cpu") if isinstance(top_k, torch.Tensor) else top_k,
+            top_p.to("cpu") if isinstance(top_p, torch.Tensor) else top_p,
+        )
+        return sampled_cpu.to(orig_device)
+
     if not logits.is_cuda:
         return _sample_cpu(logits, temperatures, top_k, top_p)
 
