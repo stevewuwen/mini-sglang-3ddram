@@ -102,3 +102,52 @@ PROXY_PORT=18081 ALLOWED_CLIENT_IP=172.17.0.5 ./fpga_proxy/start_fpga_proxy.sh
 - **启动报端口被占用**：说明本机或 FPGA 的 `18080` 端口已被占用，可换一个端口启动，如 `PROXY_PORT=18081 ./fpga_proxy/start_fpga_proxy.sh`。
 - **容器内访问本地服务（如 `127.0.0.1` 上的 `sglang`）异常**：请确认已按第 3 步同时设置 `no_proxy` / `NO_PROXY`。
 - **访问部分网站失败**：容器的出网能力与本机一致，本机直连可达的站点（如 `www.deepseek.com`、`github.com`）在容器内同样可达；本机网络本身被拦截的站点无法通过此代理绕过。
+
+---
+
+## 容器内 Gemini / Antigravity Agent 迁移与清理工具
+
+本目录同时提供用于在 FPGA 容器间打包迁移或彻底清理 Gemini / Antigravity Agent 的辅助脚本：
+
+### 1. 打包与恢复脚本：`backup_gemini_agent.py`
+
+打包 `$HOME` 下所有 Gemini / Antigravity 相关文件（包含 `~/.gemini/`、`~/.local/bin/{agy,gemini,antigravity}`、`~/.cache/{antigravity,gemini}` 及 XDG 配置/数据/状态目录），并支持在新容器中一键恢复。
+
+常用命令（在仓库根目录执行，也可直接使用脚本的绝对路径）：
+
+```bash
+# 预览将打包的文件和大小（默认归档输出到 fpga_proxy/gemini_agent_backup_<时间戳>.tar.gz，可用 -o 指定路径）
+python3 fpga_proxy/backup_gemini_agent.py --dry-run
+
+# 执行完整打包
+python3 fpga_proxy/backup_gemini_agent.py
+
+# 若只需快速打包不压缩（agy 二进制约 339MB，不压缩速度最快）
+python3 fpga_proxy/backup_gemini_agent.py --compression none
+
+# 跳过二进制或缓存，仅打包配置与会话数据
+python3 fpga_proxy/backup_gemini_agent.py --exclude-binary --exclude-cache
+
+# 在新容器中恢复
+python3 fpga_proxy/backup_gemini_agent.py --restore fpga_proxy/gemini_agent_backup_xxxx.tar.gz
+~/.local/bin/agy install   # 按需重新写入 shell PATH
+```
+
+### 2. 全部删除脚本：`clean_gemini_agent.py`
+
+彻底清理上述 `$HOME` 下所有 Gemini / Antigravity 文件、`/tmp` 下的相关临时文件，以及 `~/.bashrc` / `~/.bash_profile` / `~/.profile` / `~/.zshrc` 中由 Antigravity/agy 写入的配置行（不影响其它用户配置，也不跟随软链误删外部目录）。
+
+常用命令：
+
+```bash
+# 先预览将被删除的文件、释放空间及 shell rc 改动（强烈建议先执行）
+python3 fpga_proxy/clean_gemini_agent.py --dry-run
+
+# 交互确认后删除（需手动输入 yes）
+python3 fpga_proxy/clean_gemini_agent.py
+
+# 退出 agy 后在普通终端中无交互彻底删除（同时停止后台非祖先进程）
+python3 fpga_proxy/clean_gemini_agent.py --kill-processes --yes
+```
+
+> **提示**：执行删除前请先退出当前 `agy` 会话并在普通终端运行，避免运行中的守护进程在 `~/.gemini` 下重新生成文件。
