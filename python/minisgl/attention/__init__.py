@@ -54,6 +54,13 @@ def create_torch_native_backend(config: ModelConfig):
     return TorchNativeAttentionBackend(config)
 
 
+@SUPPORTED_ATTENTION_BACKENDS.register("zixia")
+def create_zixia_backend(config: ModelConfig):
+    from .zixia import ZixiaAttentionBackend
+
+    return ZixiaAttentionBackend(config)
+
+
 def validate_attn_backend(backend: str, allow_auto: bool = True):
     if backend != "auto":
         required_backends = backend.split(",") if "," in backend else [backend]

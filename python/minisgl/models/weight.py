@@ -72,7 +72,11 @@ def _get_expert_stack_info(key: str) -> tuple[str, int] | None:
     return f"{match.group('prefix')}.{packed_name}", int(match.group("idx"))
 
 
-def load_weight(model_path: str, device: torch.device) -> Iterator[Tuple[str, torch.Tensor]]:
+def load_weight(
+    model_path: str,
+    device: torch.device,
+    dtype: torch.dtype | None = None,
+) -> Iterator[Tuple[str, torch.Tensor]]:
     """Streaming weight loader. Yields (name, tensor) pairs already sharded, merged,
     and on device. Peak CPU memory: one full tensor + a small merge buffer."""
     from .config import ModelConfig
@@ -88,7 +92,14 @@ def load_weight(model_path: str, device: torch.device) -> Iterator[Tuple[str, to
     open_device = "cpu" if device.type == "zixia" else str(device)
 
     def _to_device(t: torch.Tensor) -> torch.Tensor:
-        return t.to(device) if t.device != device else t
+        # Cast dtype on host CPU before H2D when staged on CPU (e.g. Zixia FPGA where
+        # on-device bf16->fp16 cast runs at ~3.9 MB/s, ~1,124x slower than host CPU).
+        if dtype is not None and t.dtype != dtype and t.device.type == "cpu":
+            t = t.to(dtype)
+        t = t.to(device) if t.device != device else t
+        if dtype is not None and t.dtype != dtype:
+            t = t.to(dtype)
+        return t
 
     # Buffer for merge groups: merged_key -> {slot: tensor}
     merge_buf: Dict[str, Dict[str, torch.Tensor]] = {}

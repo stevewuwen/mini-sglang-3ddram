@@ -12,15 +12,19 @@ from minisgl.layers import set_rope_device
 from minisgl.models import create_model, load_weight
 from minisgl.moe import create_moe_backend
 from minisgl.utils import (
+    ZIXIA_SUPPORTED_PAGE_SIZES,
     device_empty_cache,
     device_reset_peak_memory_stats,
     device_synchronize,
     div_even,
     get_device_module,
+    get_zixia_topology,
     init_logger,
     is_sm90_supported,
     is_sm100_supported,
+    prepare_model_weights_for_zixia,
     torch_dtype,
+    zixia_default_page_size,
 )
 
 from .config import EngineConfig
@@ -84,6 +88,13 @@ class Engine:
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self.model.load_state_dict(self._load_weight_state_dict(config))
+        if self.device.type == "zixia":
+            prepare_model_weights_for_zixia(self.model)
+            self._zixia_token_buf: torch.Tensor | None = torch.empty(
+                max(1, config.max_running_req), dtype=torch.int32, pin_memory=True
+            )
+        else:
+            self._zixia_token_buf = None
 
         # ======================= KV cache initialization ========================
         self.num_pages = self._determine_num_pages(init_free_memory, config)
@@ -94,6 +105,7 @@ class Engine:
             page_size=config.page_size,
             device=self.device,
             dtype=self.dtype,
+            use_zixia_5d=(self.device.type == "zixia" and "zixia" in config.attention_backend),
         )
 
         # ======================= Page table initialization ========================
@@ -183,7 +195,10 @@ class Engine:
                 for k, v in self.model.state_dict().items()
             }
         else:
-            return {k: v.to(self.dtype) for k, v in load_weight(config.model_path, self.device)}
+            return {
+                k: v if v.dtype == self.dtype else v.to(self.dtype)
+                for k, v in load_weight(config.model_path, self.device, dtype=self.dtype)
+            }
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
         new_free_memory = self._sync_get_memory()[1]
@@ -258,8 +273,15 @@ class Engine:
         if self.device.type == "cpu":
             return ForwardOutput(next_tokens_gpu, next_tokens_gpu, None)
         if self.device.type == "zixia":
-            # Phase 1: synchronous D2H copy avoids PrivateUse1 cross-stream event races on FPGA.
-            next_tokens_cpu = next_tokens_gpu.to("cpu")
+            # Use a reusable pinned host buffer for DMA D2H token transfer and synchronize
+            # cleanly to avoid PrivateUse1 cross-stream event races on FPGA.
+            bs = int(next_tokens_gpu.numel())
+            if self._zixia_token_buf is None or self._zixia_token_buf.numel() < bs:
+                self._zixia_token_buf = torch.empty(bs, dtype=torch.int32, pin_memory=True)
+            tok_view = self._zixia_token_buf[:bs]
+            tok_view.copy_(next_tokens_gpu)
+            device_synchronize(self.device)
+            next_tokens_cpu = tok_view.clone()
             return ForwardOutput(next_tokens_gpu, next_tokens_cpu, None)
 
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
@@ -299,12 +321,27 @@ def _adjust_config(config: EngineConfig):
 
     if config.device == "zixia":
         assert config.tp_info.size == 1, (
-            "Zixia Phase 1 currently only supports tp_size == 1 "
-            "(enable ZCCL backend in Phase 2 for TP > 1)"
+            "Zixia currently supports tp_size == 1 (enable ZCCL backend for multi-card TP > 1)"
         )
         if config.attention_backend == "auto":
-            override("attention_backend", "torch_native")
+            topo = get_zixia_topology()
+            if topo.has_flash_attn_varlen_func and config.dtype == torch.float16:
+                override("attention_backend", "zixia")
+            else:
+                override("attention_backend", "torch_native")
             logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
+        if "zixia" in config.attention_backend:
+            if config.page_size == 1:
+                default_ps = zixia_default_page_size()
+                override("page_size", default_ps)
+                logger.info_rank0(
+                    f"Auto-selected DMA-aware page_size={config.page_size} for Zixia backend"
+                )
+            elif config.page_size not in ZIXIA_SUPPORTED_PAGE_SIZES:
+                raise ValueError(
+                    f"Zixia attention backend requires page_size in {ZIXIA_SUPPORTED_PAGE_SIZES}, "
+                    f"got {config.page_size}"
+                )
         override("use_pynccl", False)
         override("cuda_graph_max_bs", 0)
         override("cuda_graph_bs", [])

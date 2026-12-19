@@ -1,9 +1,9 @@
 # Zixia（紫霞 / ZX 550）大模型推理加速器深度使用与架构指南
 
-> **调研基准与约束声明**
-> - **目标平台**：国产 **Zixia（紫霞 / ZX 550 GPGPU / CC9100 FPGA 原型）**，当前环境部署为 `PLATFORM_TYPE=SOC`（SDK 版本 `1:1.0.0.38`），宿主机已加载 `zxgpu.ko` 并暴露 `/dev/zxgpu`。
+> **调研基准与更新声明**
+> - **目标平台**：国产 **Zixia（紫霞 / ZX 550 GPGPU / CC9100 FPGA 原型）**，当前环境部署为 `PLATFORM_TYPE=SOC`（SDK 版本 `1:1.0.0.38`），宿主机已加载 `zxgpu.ko 7.0.0.114` 并暴露 `/dev/zxgpu`。
 > - **实际代码路径**：代码根目录为 **`/root/code`**（由宿主机 `/mnt/NT00197/code` 挂载），离线模型库位于 **`/root/model/modelscope/models`**（由宿主机 `/data/model` 挂载）。
-> - **严格只读调研**：本文所有结论均来自对 `/root/code` 源码、文档、构建脚本及历史运行日志的静态只读分析，**未运行任何编译、烧录、推理或硬件探测命令**。凡源码未体现或未实测项均已如实标注。
+> - **实证状态更新（2026-12-19）**：第 1–7 节保留前期静态源码只读剖析与 12/16 排雷基线；**2026-12-19 已获得 FPGA 真机执行权限并完成全栈编译/微基准/硬件计数器/端到端实测**，全部实机确认与修正汇总于本文 **第 8 节** 及专项报告 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)。
 
 ---
 
@@ -444,13 +444,16 @@ pytest pytest/test_op.py -n4
 
 ## 6. 调研发现的环境异常与源码未体现信息（如实声明）
 
-1. **磁盘空间彻底写满（2026-12-16 复核更新）**：
-   - `/root/code`（`/dev/nvme0n1p5`）：总量 1.4T，已用 1.3T，**仅剩 11G（100%）**；
-   - 容器根 `/` 与 `/root/model`（`/dev/nvme1n1p1`）：总量 1.8T，已用 1.7T，**已从 1.5G 恶化至 `0` 字节可用（100%）**（`/root/model/modelscope/models/` 内残留 `Qwen3.5-2B/4B/9B.tar.gz` 三个归档约 26.3 GB）。
-   - **风险**：任何写 `/tmp`、`/root/.cache/triton`、`/root/.cache/torchinductor`、日志或编译产物都会立即触发 `No space left on device`，上机前**必须**协调管理员清理 `/dev/nvme1n1p1` 空间，或将缓存目录改指至尚余 11G 的 `/root/code/` 下（仍极紧张）。
+1. **磁盘空间状态更新（2026-12-19 实测）**：
+   - `/root/code`（`/dev/nvme0n1p5`）：总量 1.4T，**已清理并恢复至 `99 GiB` 可用（93%）**；
+   - 容器根 `/` 与 `/root/model`（`/dev/nvme1n1p1`）：总量 1.8T，**已从 12/16 的 `0` 字节恢复至 `6.4–6.6 GiB` 可用（100%）**；
+   - `/dev/shm` 有 `80 GiB` 空闲但挂载为 `noexec`，**不可**作为 `TRITON_CACHE_DIR`（可用于存放 `VP_OUTPUT` `.vpd` 临时文件）。
 2. **`vLLM` 仓库定位澄清**：`/root/code/vLLM` 仅为满足 SGLang 导入兼容的辅助空壳安装，不能作为独立 Zixia vLLM 推理后端使用。
 3. **`triton` 源码缺失**：`/root/code` 中无 `triton/` 源码目录（`version_query.py` 查询 `triton` 会报目录不存在），仅存有预编译 `.whl` 与 conda 环境中已安装的 `triton/backends/zixia/` 运行时文件（含 `_zixia.*.so`、`compiler.py`、`driver.py`、`matmul.py`）。
-4. **部分硬件实机物理规格需在预约后通过运行时查询确认**：静态源码中可确认通用架构属性（如无 L2、`gcdVIP_SRAM_SIZE=1.5MiB`、`ZX_VIP_SRAM_SIZE=1277952B`、48-bit VA、HDMA 32 通道、日志显示约 64GB 显存），但**当前这台 FPGA 原型板实装的精确 Cluster 数量、有效 `mpDim` 值（1/2/4）、实际工作时钟频率、DDR 物理通道拓扑与理论带宽，以及 `libbmma.so` 内部闭源排布细节**在只读源码中未直接写死，需在预约设备后通过合法的只读查询（如 `cudaGetDeviceProperties` / `torch.ops.zixia.get_mp_dim()`）实测确认。
+4. **硬件实机物理规格（2026-12-19 真机实测已确认）**：
+   - PCIe 设备为 **Synopsys `0x16c3:0xabcd`（PCIe Gen5 x16）**（非 Xilinx `0x10ee:0x7012`）；
+   - `chipModel=0x1009800`（`chipRevision=0x8005`），但当前 FPGA 比特流仅激活 **`1 MP (get_mp_dim()==1) × 1 Cluster (multi_processor_count==1)`**；
+   - 真实工作主频约 **`5.0–5.5 MHz`**（`CU_ATTR[13] CLOCK_RATE=4599530` kHz 仅为占位常数）；显存 `64.000 GiB`（`free=63.928 GiB`），`L2_cache_size=0`，`warp_size=64`，`SMEM=1,277,952 B`（1.22 MiB）；因 `mpCount==1`，`pnm_alloc(..., use_pnm=True)` 在 UMD 被拒绝。详尽实测见第 8 节与 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)。
 5. **`zx-smi` 管理节点未启用**：宿主机当前仅见 `/dev/zxgpu`，不存在 `/dev/smi_ctrl`（与 `insmod_soc.sh` 中 `smi_ctrl=0` 一致），因此在不重装驱动的情况下依赖 `/dev/smi_ctrl` 的 `zx-smi` / `zxml` 功能可能不可用。
 6. **`zxcompute` 历史设计文档清理**：`matmul_weight_cvt.md` 注明 `zxcompute` 自 commit `8a8af070` 起移除了大部分 `doc/design/` 历史设计文档，当前文档以 `doc/requirements/` 与 `doc/checklist/` 为准。
 
@@ -545,3 +548,23 @@ pytest pytest/test_op.py -n4
 | **访存延迟（拥塞诊断）** | `TOTAL_READ_LATENCY`、`TOTAL_WRITE_LATENCY`、`MAX_READ_LATENCY`、`MAX_WRITE_LATENCY`、`AVERAGE_READ_LATENCY`、`AVERAGE_WRITE_LATENCY` (cycle) | `MDUID_TC` `0x31/0x32` 等与总请求数比值（L608–614, 720–725） | 量化访存排队延迟与内存通道拥塞（可弥补缺少细粒度 instruction-stall counter 的不足） |
 
 > 附注：另存在环境变量开关 `VP_SUPPORT_FPGA_COUNTER=1`（开启 `MDUID_PA`）、`VP_SUPPORT_L2_COUNTER=1`（ZX 550 无 L2）、`VP_SUPPORT_DX11_COUNTER=1`（L88–106）。此外 `torch_zixia` `Stream`（`core/streams.py:14-29`）已完整支持 `Stream(device=dev, priority=0)` 参数。
+
+---
+
+## 8. 2026-12-19 真机全栈实测关键修正与增补（完整报告见专项文档）
+
+> 2026-12-19 在获得 `XH410G-106-B0` FPGA 权限后，完成了全栈硬件探针、PCIe/DRAM 带宽标定、原生算子与 Triton 3.4.0 融合实测、17 项硬件计数器剖析及 `mini-sglang-3ddram` L0–L3 端到端验证。以下列出对第 1–7 节静态分析的 **8 项关键实机修正与新增发现**（完整表格与数据见 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)）：
+
+1. **硬件拓扑实机定性**：PCIe 为 **Synopsys `0x16c3:0xabcd` Gen5 x16**；`chipModel=0x1009800`，但当前比特流实装激活 **`1 MP × 1 Cluster`**（`get_mp_dim()==1`, `multi_processor_count==1`），工作主频实测 **`~5.0 MHz`**。因 `drv_api.cpp:4444` 拒绝 `mpCount==1`，`pnm_alloc(..., use_pnm=True)` 在本板当前比特流必败。
+2. **17 项硬件计数器真实作用域修正**：实测重启前后 bit 11 均已清零（无 `0xFFFFFFFF`）；但 **`TOTAL_READ/WRITE_BANDWIDTH (MByte)` 仅统计 TC/NN 引擎流量**（`MDUID_HI 0x01/0x02` 在当前比特流返 0）。Async DMA 通过 `ASYNC_DMA_BUSYCYCLES`、`TOTAL_SRAM_READ/WRITE` 与 `TOTAL/AVERAGE_READ/WRITE_LATENCY`（可反推 256B 请求数）观测；CC / Triton 核通过 `GPUTOTALCYCLES` / `GPUBUSYCYCLES` 观测。
+3. **三大隐藏系统带宽悬崖（静态调研未覆盖）**：
+   - **Pageable D2H (`0.29 MB/s`) vs Pinned D2H (`219.7 MB/s`) — `363×–750×` 悬崖**：`drv_api.cpp:6702` 在非阻塞 + 未 pin 时强制 CPU BAR2 MMIO 读；所有 D2H（尤其 Sampler logits）必须使用 `pin_memory=True`；
+   - **连续 D2D `copy_()` (`0.60 MB/s`) vs CC (`51.3 MB/s`) / TC `trsp1` (`378.5 MB/s`) — `85×–631×` 悬崖**：`hal.cpp:8302` 硬编码 `hwType = HWCOPY_CPU`，导致连续张量 D2D `copy_()` 绕回宿主机 CPU 做 BAR2 MMIO；
+   - **设备侧 `bf16→fp16` Cast (`3.88 MB/s`) 较 CPU 慢 `1,124×`**：权重加载必须在 CPU 侧完成 dtype 转换再 H2D（`Qwen3-0.6B` 加载从推算 `~810 s` 降至 `11.65 s`）。
+4. **`trsp1` 权重双红利与 `.contiguous()` 陷阱**：`matmul_weight_cvt(..., trsp1=True)` 返回列主序 `stride=(1, N)`（`is_contiguous()==False`），**严禁再调 `.contiguous()`**（否则强行转置物理块并丢弃 `ZixiaBackendMeta`，导致乱码且慢 `8.5×`）。正确调用下 `Llama3-8B` Linear 周期加速 **`5.27×`**（TC 有效带宽 **`86.4 B/cycle` = 67.5% AXI 峰值**），`lm_head (151936×1024)` 亦支持 `trsp1` 并提速 **`4.71×`**（误差 `0.00000`）。
+5. **原生 `rms_norm` 与 5D `flash_attn_varlen_func` 实测能力更新**：
+   - 当前 `zxcompute 988fcbbe` 中，`torch.ops.zixia.rms_norm` 已实测正常支持 2D/3D 非连续输入（误差 `0.0019`），且因走 Async DMA + VIP SRAM 相对 PyTorch 提速 **`4.97×–36.10×`**；
+   - `torch.ops.zixia.flash_attn_varlen_func` 实测完整支持 **`page_size=16/32/64/256`**（误差 `≤5e-5`），较 `torch_native` 提速 **`6.37×–140.48×`**；固定 `B=4, Sk=256` 下 `page_size=16→64→256` 带来 **`3.27×` 硬件周期加速**、`3.56×` DMA 缩减与 `16×` TC 读放大消除。
+6. **无 L2 + Async DMA 融合反转定律**：Triton 3.4.0 Zixia 后端一次编通 3 个融合核（`FusedRoPEAndStoreKV` 获 **`27.65×` 周期加速**、`FusedSiLUMul` 获 `1.39×–6.10×`）；但 `FusedAddRMSNorm` 在 Decode `M=1, N=4096` Triton 胜 `1.32×` 周期 / `3.53×` 墙钟，在 Prefill `M=128, N=4096` 反输给原生 Async DMA `rms_norm` **`4.72×` 周期**（Triton 走 CC 无 DMA）。
+7. **工具链与 `torch_zixia` 最新分支更新**：`zxcc` 独立编译真机验证通过；`torch.compile` 开箱提速 `10.68×`；`torch_zixia` `origin/master`（`5f8ceac`, Dec 17）已合入 `set_weight_layout`、`near_memory.cpp` 与 `flash_attn_varlen_forward`。
+8. **`mini-sglang-3ddram` 端到端实测成果**：L0–L2 `4/4` 全绿；L3 真实 28 层 `Qwen3-0.6B` 5/5 逐 token 与 CPU FP32 Golden 完全一致（`gen5=197.01 s`，快于远端官版 `sglang` `388.46 s` 近 2×）；全宽单层 5 级消融（`B=4, Sk=256`）实现 **`42.58×`（`Qwen3-0.6B`）与 `19.56×`（`Llama-3-8B`，TC 利用率 `82.7%`）** 硬件周期加速。

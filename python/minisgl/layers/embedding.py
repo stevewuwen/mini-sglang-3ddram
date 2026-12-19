@@ -62,6 +62,11 @@ class ParallelLMHead(VocabParallelEmbedding):
         self.bias = torch.empty(self.num_embeddings_tp) if bias else None
         self.tied_embedding = tied_embedding
         assert (tied_embedding is not None) == tie_word_embeddings
+        # Optional pre-converted Zixia trsp1/pnm shadow weight when tied_embedding is active
+        # (preserves row-major embed_tokens.weight for F.embedding).
+        self._trsp1_weight: torch.Tensor | None = None
+        self._weight_is_trsp1: bool = False
+        self._weight_is_pnm: bool = False
 
     def load_state_dict(
         self,
@@ -101,8 +106,18 @@ class ParallelLMHead(VocabParallelEmbedding):
             x = x[indices.long()].contiguous()
             del indices
 
-        module = self.tied_embedding or self
-        logits = linear_forward(x, module.weight, self.bias)
+        if self._trsp1_weight is not None:
+            weight = self._trsp1_weight
+            preconverted = True
+        else:
+            module = self.tied_embedding or self
+            weight = module.weight
+            preconverted = (
+                (self._weight_is_trsp1 or self._weight_is_pnm)
+                if self.tied_embedding is None
+                else False
+            )
+        logits = linear_forward(x, weight, self.bias, weight_preconverted=preconverted)
         if self.tp_size == 1:
             return logits
         input_shape = logits.shape

@@ -1,10 +1,9 @@
 # mini-sglang-3ddram：Zixia FPGA 全栈移植、推理引擎架构设计与 3D DRAM 近存计算顶会论文路线图
 
 > **文档定位与事实边界声明**
-> - **已完成基线**：本地仓库 [mini-sglang-3ddram](file:///home/wenjun/mini-sglang-3ddram) 已完成 **Phase 1 Zixia 适配代码改造**（17 个核心文件 + [test_zixia_phase1.py](file:///home/wenjun/mini-sglang-3ddram/tests/cpu/test_zixia_phase1.py)，35/35 测试全绿），并完成本地顶会级基准评测（完整实测数据见 [BENCHMARK_REPORT.md](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/BENCHMARK_REPORT.md)）。
-> - **硬件事实来源**：所有关于 Zixia（紫霞 / ZX 550 / CC9100 FPGA）的驱动、算子、存储与 PNM 接口细节均严格来自只读调研文档 [accelerator_guide.md](file:///home/wenjun/mini-sglang-3ddram/docs/accelerator_guide.md) 与环境规范 [how_to_connect_to_fpga.md](file:///home/wenjun/mini-sglang-3ddram/docs/how_to_connect_to_fpga.md)。
-> - **安全红线**：本文第一部分的所有 FPGA 执行命令仅作**预约通过后的实机移植 Runbook**，未预约前严禁在远端 `lsw-dev` 执行任何编译或硬件推理命令。
-> - **【2026-12-16 源码排雷修正与 ATC 2027 极限裁剪指引】**：经 2026-12-16 源码级复核，本文第三部分的 M1–M4 完整版定位为 **6–9 个月中长期完整路线图（冲刺 ASPLOS / MICRO / EuroSys / SOSP，含 C++ 底层改造）**；若冲刺 **ACM ATC 2027（2027-01-19 截稿，仅 34 天）**，必须严格执行裁剪后的 2 机制冲刺方案与三道熔断线，详见独立文档 [atc2027_sprint_plan_and_audit.md](file:///home/wenjun/mini-sglang-3ddram/docs/atc2027_sprint_plan_and_audit.md) 与 [accelerator_guide.md](file:///home/wenjun/mini-sglang-3ddram/docs/accelerator_guide.md) 第 7 节。
+> - **已完成基线（2026-12-19 真机实测更新）**：`mini-sglang-3ddram` 已完成 **Phase 1 Zixia 适配代码改造**（35/35 本地单测全绿）+ **本地顶会级基准评测**（[BENCHMARK_REPORT.md](../benchmark/paper_eval/BENCHMARK_REPORT.md)）+ **真实 Zixia FPGA（XH410G-106-B0）L0–L3 全栈冒烟、Triton 融合实测与全宽单层 5 级消融验证**（完整真机实测报告见 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)）。
+> - **硬件事实来源**：静态源码分析见 [accelerator_guide.md](accelerator_guide.md) 与 [how_to_connect_to_fpga.md](how_to_connect_to_fpga.md)；**2026-12-19 实机探测与性能实测已全部补充至 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)**（确认本机当前比特流为 `1 MP × 1 Cluster @ ~5.0 MHz`，PCIe Synopsys `0x16c3:0xabcd` Gen5 x16，64 GiB 显存）。
+> - **【ATC 2027 冲刺 vs 中长期完整路线区分】**：本文第三部分 M1–M4 为 **6–9 个月中长期完整路线图（冲刺 ASPLOS / MICRO / EuroSys / SOSP，含 C++ 底层改造与多 MP 硬件扩展）**；冲刺 **ACM ATC 2027（2027-01-19 截稿）** 现已由 2026-12-19 真机 `mpDim==1` 门控正式锁定 **分支 B2-强化态**，详见 [atc2027_sprint_plan_and_audit.md](atc2027_sprint_plan_and_audit.md)。
 
 ---
 
@@ -52,9 +51,17 @@ export MINISGL_DISABLE_TVM_FFI=1   # 离线容器无 tvm_ffi，强制走已验�
 
 ---
 
-### 1.1 Stage 1（Phase 1 FPGA 首通验证：5 级渐进式冒烟，1–2 天）
+### 1.1 Stage 1（Phase 1 FPGA 首通验证：L0–L3 已于 2026-12-19 全部实机通过 ✅）
 
-> **FPGA 调试黄金法则**：CC9100 FPGA 原型主频远低于 ASIC（历史日志显示 SGLang `Qwen3-0.6B` 服务启动 ~265s、生成 5 tokens ~388s）。**千万不要上来直接跑大 Prompt 或长 Decode**，必须按 **L0 → L4** 逐级验证，把 90% 的潜在 PrivateUse1 算子兼容性问题消灭在秒级单测阶段。
+> **2026-12-19 真机实测验收记录**（详尽数据见 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)）：
+> - **L0 ✅**：`device=zixia:0`, `name='ZIXIA 550'`, `free_mem=63.928 GiB / 64.000 GiB`, **`mpDim=1`**, **`multi_processor_count=1`**, `warp_size=64`, `L2=0`, `SMEM=1.22 MiB`, 真实主频 **`~5.0 MHz`**；`Stream(device=dev)` 与 `VIV_CUDA_PROFILER=1`（无 `0xFFFFFFFF`）全部正常。
+> - **L1 & L2 ✅**：`pytest -o addopts="" -v tests/zixia/test_zixia_cmodel.py` 在真机 **4/4 全绿（71.79 s）**，Llama 与 Qwen3（QK-Norm/GQA/Chunked Prefill/RadixCache）均与 CPU FP32 Golden 逐 token 对齐。
+> - **L3 ✅**：真实 28 层 `Qwen3-0.6B`（CPU 侧先转 `fp16` 再 H2D 加载仅 `11.65 s`，绕开了设备侧 `bf16→fp16` 慢 `1,124×` 的陷阱）：TTFT `47.08 s`，TPOT `37.05 s`，`gen5=197.01 s`（快于远端官版 `sglang` `388.46 s` 近 **2×**），生成 `[12095, 13, 576, 6722, 315]`（`' Paris. The capital of'`）与 CPU FP32 Golden **5/5 = 100% 精确一致**，RadixCache 复用 100% 一致！
+> - **Stage 1 暴露的 4 个必修复代码级性能悬崖（优先并入 Stage 2）**：
+>   1. `engine.py:186` 须改为 **CPU 侧先转 `dtype` 再 H2D**（`~810 s → 11.65 s`）；
+>   2. `linear.py:22` **严禁对 `trsp1` 权重调用 `.contiguous()`**（`trsp1` 权重逻辑 `stride=(1, N)`，调 `.contiguous()` 会破坏权重并丢 `ZixiaBackendMeta` 导致乱码与慢 `8.5×`）；
+>   3. `norm.py:160-161` 须消除 `residual.copy_(h)` / `out.copy_(res)` 连续 D2D `copy_`（绕开 `hal.cpp:8302` `0.60 MB/s` CPU BAR2 MMIO 陷阱）；
+>   4. `sample.py:93-94` 须改用可复用 `pin_memory=True` Host Buffer（绕开 Pageable D2H `0.29 MB/s` 悬崖，随机采样提速 `~300×`）。
 
 #### L0：设备、显存与 PNM 硬件能力探针（耗时 ~3s）
 ```bash
@@ -153,9 +160,9 @@ python -m minisgl \
 
 | 优先级 | 改造模块（本地路径） | 接入的 Zixia 原生能力 | 关键技术细节与避坑指南 |
 | :--- | :--- | :--- | :--- |
-| **P0** | [layers/linear.py](file:///home/wenjun/mini-sglang-3ddram/python/minisgl/layers/linear.py) | `torch.ops.zixia.linear` + `torch.ops.zixia.matmul_weight_cvt`（FP8 用 `linear_qnt`） | `torch_zixia` 仅 monkey-patch 了 `nn.Linear.forward`，未 patch `F.linear`，因此必须在 `_LinearTPImpl.forward` 中显式分发 `torch.ops.zixia.linear(x, self.weight, self.bias)`；加载权重后一次性执行 `matmul_weight_cvt(w, kn_corder=False, trsp1=True, pnm=False)` 启用硬件 TC 排布 `[K/16, N, 16]`（要求 `K % 16 == 0`）。 |
-| **P1** | 新增 `attention/zixia.py` 并注册 `"zixia"` 后端 | Prefill：`torch.ops.zixia.flash_attn_varlen_forward`（4D Paged KV，**注：需 `torch_zixia` `cf9abff`，当前 `test_sglang` 分支缺失**）<br/>Decode：`torch.ops.zixia.flash_attn_varlen_func`（底层路由至 `zxattn::PagedAttentionForward` 5D FP16 Decode） | 直接复用 `mini-sglang` 已有的 `HybridBackend` 机制！在 `prepare_metadata` 中构造 `block_table`（`int32` 页号索引），彻底消灭 `torch_native` 的逐请求 Python 循环与拷贝。<br/>**2026-12-16 实证避坑**：`flash_attn_varlen_func` 仅支持 FP16 与 `max_seqlen_q=1`，`page_block_size <= 256`（CI 仅测 `64`/`256`），且 5D 布局 `[mpDim, blocks_per_mp, page_size, H_kv_per_mp, D]` 是**按 `H_kv` 头切分 MP**，与 4D Prefill 存在布局撕裂；每次调用还含 1 次同步 D2H `cudaMemcpy`（破坏 Graph 捕获）。 |
-| **P2** | [layers/norm.py](file:///home/wenjun/mini-sglang-3ddram/python/minisgl/layers/norm.py), [layers/activation.py](file:///home/wenjun/mini-sglang-3ddram/python/minisgl/layers/activation.py), [layers/rotary.py](file:///home/wenjun/mini-sglang-3ddram/python/minisgl/layers/rotary.py), [kvcache/mha_pool.py](file:///home/wenjun/mini-sglang-3ddram/python/minisgl/kvcache/mha_pool.py) | `torch.ops.zixia.rms_norm` + Zixia Triton 3.4.0 融合内核 | **踩坑 1（2026-12-16 源码实证）**：`torch.ops.zixia.rms_norm` 在 `zxcompute` 绑定中硬编码 `norm_axes={2}`，**且底层忽略输入 stride**（见远端 `sglang/layernorm.py:562-570`），任何非连续视图（如融合投影 `split()` 切片或 QK-Norm 视图）**必须先 `.contiguous()`** 否则除第 0 行外全为垃圾！<br/>**踩坑 2**：针对无 L2 架构，优先用 `@triton.jit` 编写 3 个核心融合内核：`fused_add_rmsnorm_triton`、`fused_silu_mul_triton`、`fused_rope_and_store_kv_triton`（全部为纯向量/访存操作，避开 `tt.dot` lowering 限制；注意 Zixia `warp_size=64`！）。开启 `TRITON_ZIXIA_DEBUG=1` 检查 `.raw.ttgir`。 |
+| **P0 ✅** | [utils/zixia_config.py](../python/minisgl/utils/zixia_config.py), [models/weight.py](../python/minisgl/models/weight.py), [layers/linear.py](../python/minisgl/layers/linear.py), [layers/embedding.py](../python/minisgl/layers/embedding.py), [engine/engine.py](../python/minisgl/engine/engine.py) | `torch.ops.zixia.linear` + `matmul_weight_cvt(trsp1=True, pnm=...)` + CPU-side dtype cast | **2026-12-19–20 已合入主干并验收 ✅**：(1) CPU 侧完成 `bf16→fp16` 转换再 H2D（读取+H2D 仅 `10.3 s`）；(2) 加载后自动转换全部线性层权重，并为 `tie_word_embeddings=True` 的 `ParallelLMHead` 构建独立 `_trsp1_weight` 影子权重（保护 `embed_tokens`）；(3) `linear_forward` 缓存转换标记并严禁对 `trsp1`/`pnm` 权重调用 `.contiguous()`。详见 [zixia_phase2_implementation_and_eval.md](zixia_phase2_implementation_and_eval.md)。 |
+| **P1 ✅** | 新增 [kvcache/zixia_pool.py](../python/minisgl/kvcache/zixia_pool.py) 与 [attention/zixia.py](../python/minisgl/attention/zixia.py)（注册 `"zixia"` 后端） | Prefill：4D `torch.ops.zixia.flash_attn` + 多 MP 5D gather 安全回退<br/>Decode：5D `torch.ops.zixia.flash_attn_varlen_func`（默认 `page_size=64`，支持 `8/16/32/64/128/256`） | **2026-12-19–20 已合入主干并验收 ✅**：多 MP 就绪 5D 池按层独立分配 `[mp_dim, num_pages, page_size, head_k_per_mp, head_dim]`（支持 2 MiB PNM Bank 对齐）；真机 28 层 `Qwen3-0.6B` `B=4, Sk=256` 下 `ps=16→64→256` 使完整 28 层 Decode 墙钟由 `23.60 s → 15.02 s → 13.30 s`（较 `L3_ps16 31.33 s` 快 **`2.35×`**）。 |
+| **P2 ✅** | 新增 [kernel/triton/zixia_fused.py](../python/minisgl/kernel/triton/zixia_fused.py)，更新 [layers/norm.py](../python/minisgl/layers/norm.py), [layers/activation.py](../python/minisgl/layers/activation.py), [layers/attention.py](../python/minisgl/layers/attention.py), [engine/sample.py](../python/minisgl/engine/sample.py) | 原生 `rms_norm` + 阶段自适应 3 个 Triton 3.4.0 融合内核 + Pinned Sampler | **2026-12-19–20 已合入主干并验收 ✅**：(1) 彻底消灭 `norm.py` 与 QK-Norm 的 D2D `copy_()`；(2) `sample.py` 复走 Pinned PCIe DMA 读回 FP16 logits 并在 CPU 采样，兼治 `0.29 MB/s` 悬崖与 `torch_zixia ac6f6ef` `B≥2` 大词表 `argmax` 归约损坏；(3) 3 融合核合入后，真实 28 层 `Qwen3-0.6B` 短上下文稳态 TPOT 达 **`8.92–9.07 s`**（Mean `9.22 s`，较 Phase 1 `37.05 s` 快 **`4.02×`**，反超静态离线 `modelzoo 9.44 s`），`gen5 58.44 s`（较官方 `sglang 388.46 s` 快 **`6.65×`**）。 |
 | **P3** | [engine/engine.py](file:///home/wenjun/mini-sglang-3ddram/python/minisgl/engine/engine.py), [scheduler/scheduler.py](file:///home/wenjun/mini-sglang-3ddram/python/minisgl/scheduler/scheduler.py) | ZCCL 多卡 TP + 异步流重叠（注：`ZIXIAGraph` 暂未暴露 Python API） | Phase 1 已在 `engine.py` 预留 `dist_backend = "zccl"`；`torch.zixia.Stream(device=dev)` 已确认支持。**2026-12-16 实证修正**：`torch_zixia` 虽编译了 `ZIXIAGraph.cpp.o` 但未提供 Python 绑定，`zxtctoolkit` SQLite 仅省首次 Plan 冷启动；故 34 天 ATC 窗口内不做图捕获，改为消除热路径冗余拷贝与高频 `weight_layout_flags` 查询。 |
 
 ---
@@ -390,7 +397,8 @@ flowchart LR
 - **顶会级评测套件与原始结果**：
   - 评测脚本：[run_paper_benchmark.py](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/run_paper_benchmark.py)、[numa_worker.py](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/numa_worker.py)、[generate_report.py](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/generate_report.py)
   - 评测报告与原始数据：[BENCHMARK_REPORT.md](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/BENCHMARK_REPORT.md)、[paper_benchmark_results.json](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/results/paper_benchmark_results.json)、[cross_backend_e2e.csv](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/results/cross_backend_e2e.csv)、[batch_scaling.csv](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/results/batch_scaling.csv)、[context_scaling.csv](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/results/context_scaling.csv)
-- **Zixia 硬件调研、连接规范与 ATC 2027 冲刺审计文档**：
-  - [accelerator_guide.md](file:///home/wenjun/mini-sglang-3ddram/docs/accelerator_guide.md)（含 2026-12-16 第 7 节源码排雷增补）
-  - [how_to_connect_to_fpga.md](file:///home/wenjun/mini-sglang-3ddram/docs/how_to_connect_to_fpga.md)
-  - [atc2027_sprint_plan_and_audit.md](file:///home/wenjun/mini-sglang-3ddram/docs/atc2027_sprint_plan_and_audit.md)（ATC 2027 34 天审计、红绿灯表、客观投稿可行性评估、机时申请模板与 W0–W4 日程）
+- **Zixia 硬件调研、真机实测、连接规范与 ATC 2027 冲刺审计文档**：
+  - [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)（**2026-12-19 真机全栈探索、微基准、17 项硬件计数器、Triton 融合与 L0–L3/单层 5 级消融完整报告**）
+  - [accelerator_guide.md](accelerator_guide.md)（含 12/16 第 7 节源码排雷与 12/19 第 8 节真机修正）
+  - [how_to_connect_to_fpga.md](how_to_connect_to_fpga.md)
+  - [atc2027_sprint_plan_and_audit.md](atc2027_sprint_plan_and_audit.md)（ATC 2027 审计、分支 B2 真机锁定结论与日程）

@@ -47,6 +47,10 @@ def paged_attention_varlen_torch(
       - `float32`, `bfloat16`, and `float16`.
     """
     assert q.ndim == 3, f"Expected 3D query tensor [total_q, H_q, D], got shape {tuple(q.shape)}"
+    if k_cache.ndim == 5 and k_cache.shape[0] == 1:
+        k_cache = k_cache[0]
+    if v_cache.ndim == 5 and v_cache.shape[0] == 1:
+        v_cache = v_cache[0]
     assert k_cache.ndim in (3, 4), f"Expected 3D or 4D k_cache, got {k_cache.ndim}D"
     assert v_cache.ndim in (3, 4), f"Expected 3D or 4D v_cache, got {v_cache.ndim}D"
 

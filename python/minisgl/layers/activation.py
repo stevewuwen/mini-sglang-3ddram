@@ -7,6 +7,19 @@ if TYPE_CHECKING:
 
 
 def silu_and_mul(x: torch.Tensor, out: torch.Tensor | None = None):
+    if x.device.type == "zixia":
+        import torch
+        from minisgl.utils import get_zixia_topology, zixia_triton_fusion_enabled
+
+        if (
+            x.dtype == torch.float16
+            and zixia_triton_fusion_enabled()
+            and get_zixia_topology().has_triton
+        ):
+            from minisgl.kernel.triton.zixia_fused import triton_silu_and_mul
+
+            return triton_silu_and_mul(x, out=out)
+
     if not x.is_cuda:
         import torch.nn.functional as F
 

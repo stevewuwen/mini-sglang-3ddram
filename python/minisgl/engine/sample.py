@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List
 
 import torch
-from minisgl.utils import is_sm90_supported, nvtx_annotate, should_pin_memory
+from minisgl.utils import device_synchronize, is_sm90_supported, nvtx_annotate, should_pin_memory
 
 if TYPE_CHECKING:
     from minisgl.core import Batch
@@ -80,22 +80,45 @@ def _sample_cpu(
     return sorted_indices.gather(-1, sampled_sorted_idx).squeeze(-1)
 
 
+def _zixia_d2h_pinned(
+    tensor: torch.Tensor,
+    pinned_buf: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Copy a Zixia device tensor to host via pin_memory=True PCIe DMA (~220 MB/s)
+    instead of pageable D2H CPU BAR2 MMIO reads (~0.29 MB/s).
+    """
+    src = tensor if tensor.is_contiguous() else tensor.contiguous()
+    if (
+        pinned_buf is None
+        or pinned_buf.dtype != src.dtype
+        or pinned_buf.ndim != src.ndim
+        or any(pinned_buf.shape[i] < src.shape[i] for i in range(src.ndim))
+        or (src.ndim >= 2 and pinned_buf.shape[1:] != src.shape[1:])
+    ):
+        pinned_buf = torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
+    view = pinned_buf[: src.shape[0]] if src.ndim >= 1 else pinned_buf
+    view.copy_(src)
+    device_synchronize(src.device)
+    return view, pinned_buf
+
+
 def sample_impl(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     top_k: torch.Tensor | int | None,
     top_p: torch.Tensor | float | None,
+    *,
+    pinned_logits_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if logits.device.type == "zixia":
-        # Avoid slow/unstable WarpMergeSort & multinomial kernels on Zixia CMODEL/FPGA
-        # by running FP32 top-k/top-p sampling on host CPU for the small [bs, vocab] tensor.
+        # Transfer FP16/BF16 logits via pinned PCIe DMA (~7 ms for Qwen3 151936 vocab vs
+        # ~2,100 ms pageable FP32 D2H), then cast to FP32 and run top-k/top-p on host CPU.
         orig_device = logits.device
-        sampled_cpu = _sample_cpu(
-            logits.to("cpu"),
-            temperatures.to("cpu"),
-            top_k.to("cpu") if isinstance(top_k, torch.Tensor) else top_k,
-            top_p.to("cpu") if isinstance(top_p, torch.Tensor) else top_p,
-        )
+        logits_cpu, _ = _zixia_d2h_pinned(logits, pinned_logits_buf)
+        temps_cpu, _ = _zixia_d2h_pinned(temperatures)
+        top_k_cpu = _zixia_d2h_pinned(top_k)[0] if isinstance(top_k, torch.Tensor) else top_k
+        top_p_cpu = _zixia_d2h_pinned(top_p)[0] if isinstance(top_p, torch.Tensor) else top_p
+        sampled_cpu = _sample_cpu(logits_cpu, temps_cpu, top_k_cpu, top_p_cpu)
         return sampled_cpu.to(orig_device)
 
     if not logits.is_cuda:
@@ -123,6 +146,7 @@ def sample_impl(
 class Sampler:
     device: torch.device
     vocab_size: int
+    _zixia_logits_buf: torch.Tensor | None = field(default=None, init=False, repr=False)
 
     def prepare(self, batch: Batch) -> BatchSamplingArgs:
         params = [r.sampling_params for r in batch.reqs]
@@ -143,6 +167,29 @@ class Sampler:
 
     @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
+        if logits.device.type == "zixia":
+            # Transfer FP16/BF16 logits via reusable pinned host buffer (PCIe DMA ~220 MB/s,
+            # ~7-10 ms for B=1..4 x 151936 vocab) and run greedy argmax or FP32 top-k/top-p on
+            # host CPU. This simultaneously avoids:
+            #   1) on-device fp16->fp32 cast & slow pageable D2H (~0.29 MB/s), and
+            #   2) torch_zixia (test_sglang ac6f6ef) multi-row large-vocab argmax reduction bug
+            #      which corrupts rows >= 1 when B >= 2 and vocab_size == 151936.
+            logits_cpu, self._zixia_logits_buf = _zixia_d2h_pinned(logits, self._zixia_logits_buf)
+            if args.temperatures is None:
+                return torch.argmax(logits_cpu, dim=-1).to(logits.device)
+            temps_cpu, _ = _zixia_d2h_pinned(args.temperatures)
+            top_k_cpu = (
+                _zixia_d2h_pinned(args.top_k)[0]
+                if isinstance(args.top_k, torch.Tensor)
+                else args.top_k
+            )
+            top_p_cpu = (
+                _zixia_d2h_pinned(args.top_p)[0]
+                if isinstance(args.top_p, torch.Tensor)
+                else args.top_p
+            )
+            sampled_cpu = _sample_cpu(logits_cpu, temps_cpu, top_k_cpu, top_p_cpu)
+            return sampled_cpu.to(logits.device)
         if args.temperatures is None:  # greedy sampling
             return torch.argmax(logits, dim=-1)
         return sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)

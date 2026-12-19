@@ -9,10 +9,10 @@
 > 2. **FPGA 硬件需提前预约，默认严格只读**：除非用户明确告知已预约硬件并授权运行，否则**严禁**执行任何会编译、烧录、加载/卸载驱动（`insmod`/`rmmod`）、读写寄存器、启动推理服务或调用加速卡的命令/脚本（含 `python run.py`、`sglang.launch_server`、`pytest`、`zx-smi`、`torch.zixia.*` 初始化等）。只读调研期间仅允许使用 `ls`、`cat`、`head`/`tail`/`sed`、`find`、`grep`、`git status/log/diff/rev-parse`、`df`、`free`、`which`、`--version` 等无副作用命令。
 > 3. **多用户共享宿主机，严禁碰其他容器**：宿主机运行着多名开发者的容器（如 `gsl-dev`、`han-dev`、`jz-dev`、`wangchen-dev` 等）；通过宿主机接入时，**仅允许访问 `lsw-dev` 容器**。
 > 4. **特权容器高风险提示**：`lsw-dev` 以 `Privileged=true` 启动且宿主机已加载 `zxgpu.ko`（`/dev/zxgpu` 权限为 `0777`），任何错误操作均可能直接影响共享 FPGA 硬件。
-> 5. **磁盘空间已彻底写满告警**（2026-12-16 实测现状）：
->    - `/root/code`（`/dev/nvme0n1p5`）：1.4T 已用 1.3T，**仅余 ~11 GiB（100%）**；
->    - 容器根 `/` 与 `/root/model`（`/dev/nvme1n1p1`）：1.8T 已用 1.7T，**已恶化至 `0` 字节可用（100%）**（`/root/model/modelscope/models/` 内残留 `Qwen3.5-2B/4B/9B.tar.gz` 约 26.3 GB）。
->    - **禁止**在容器内随意生成临时大文件、缓存或全量编译产物，上机前须先协调清理 `/dev/nvme1n1p1`。
+> 5. **磁盘空间状态与缓存路径规范**（2026-12-19 实测更新）：
+>    - `/root/code`（`/dev/nvme0n1p5`）：1.4T 已用 1.3T，**可用 `99 GiB`（93%）**（已较 12/16 的 11 GiB 缓解）；
+>    - 容器根 `/` 与 `/root/model`（`/dev/nvme1n1p1`）：1.8T 已用 1.7T，**可用 `6.4–6.6 GiB`（100%）**（已较 12/16 的 `0` 字节缓解，但仍偏紧）；
+>    - `/dev/shm`：可用 `80 GiB`，但**挂载为 `noexec`**，**禁止**将 `TRITON_CACHE_DIR` 指向 `/dev/shm`（加载 `.so` 会报 `failed to map segment from shared object`）；临时大日志/二进制 `.vpd`（`VP_OUTPUT`）可放 `/dev/shm`，编译产物与 Triton 缓存应放 `/root/code/` 或保持定期清理。
 
 ---
 
@@ -189,6 +189,10 @@ docker exec -it lsw-dev bash
 | 容器内 `python3` 版本不对或找不到 `zxcc` / `torch_zixia` | 全部环境 | 非交互式 `docker exec ... bash -c` 或非交互式子 shell **均不会加载 `/root/.bashrc`**，默认命中系统 `/usr/bin/python3`（3.12.3）而非 Conda `dev`（3.12.7），且未设置 `ZIXIA_PATH`/`LD_LIBRARY_PATH`/`PYTHONPATH` | 只读查包可直接调用 `/root/.conda/envs/dev/bin/python` 或 `/root/.conda/envs/dev/bin/pip`；**仅在预约并授权执行任务时**显式 `source` 环境（见第 4.2 节） |
 | `rg: command not found` / `tree: command not found` | 全部环境 | 容器内未安装 `ripgrep`、`tree`、`tmux`、`clang` | 代码搜索改用 **`grep -rn`**（结合 `--include` / `--exclude-dir`），目录浏览改用 **`find <dir> -maxdepth N`** |
 | `scp` 上传到 `/mnt/NT00197/code` 报 `Permission denied` 或传到 `~/` 报 `No space left on device` | `wenjun` / `lintern007` | 宿主机 `/mnt/NT00197/code` 权限为 `root:root 0755`（`ubuser` 只读），而宿主机根分区 `/`（含 `/home/ubuser`）剩余 `0` 字节 | 先 `scp` 到宿主机 **`/tmp/`**（`tmpfs`，约 61 GiB 空闲，`ubuser` 可写），再用 `sudo mv` 移入 `/mnt/NT00197/code/`，详见第 6 节 |
+| `TRITON_CACHE_DIR=/dev/shm/...` 报 `failed to map segment from shared object` | 全部环境 | `/dev/shm`（80 GiB）以 `noexec` 挂载，Triton 编译出的 `zixia_utils.*.so` 无法 mmap 执行 | 将 `TRITON_CACHE_DIR` 与 `TORCHINDUCTOR_CACHE_DIR` 设为可执行分区路径（如 `/root/.cache/triton` 或 `/root/code/.tmp_triton_cache`） |
+| 在 `mini-sglang-3ddram` 运行 `pytest` 报 `unrecognized arguments: --cov=minisgl` | 全部环境 | 离线 Conda `dev` 未安装 `pytest-cov`，与 `pyproject.toml` 默认 `addopts` 冲突 | 运行时显式加 **`pytest -o addopts=""`** |
+| `VIV_CUDA_PROFILER=1` 在当前目录留下 `vprofiler_*.vpd` 污染 Git | 全部环境 | 未指定 `VP_OUTPUT` 时 UMD 默认写入当前工作目录 | 运行前导出 **`export VP_OUTPUT=/dev/shm/vprof_run`** |
+| 实机大矩阵 `torch.randn(..., device="zixia")` 或设备侧 `bf16->fp16` 卡顿数分钟 | 全部环境 | 5 MHz 单 Cluster FPGA 上随机生成与 `bf16→fp16` 转换极慢（实测 `16 MiB` 转换慢 CPU `1,124×`） | 先在 CPU 生成或完成 dtype 转换再 `.to("zixia:0")`（H2D 达 `165–215 MB/s`）；D2H 务必使用 `pin_memory=True`（否则 Pageable D2H 跌至 `0.29 MB/s`） |
 
 ---
 
@@ -239,10 +243,14 @@ export PYTHONPATH=${PYTHONPATH:-}:/root/code/sglang/python:/root/code/sglang/sgl
 
 ## 5. 环境硬件规格与可用基础工具清单
 
-### 5.1 系统与硬件概览（实测只读信息）
-- **宿主机**：`XH410G-106-B0`（内网 IP `192.168.200.106`），Linux `5.15.0-119-generic` x86_64，32 vCPU，121 GiB RAM，32 GiB Swap；宿主机 Python `3.10.12`。
+### 5.1 系统与硬件概览（2026-12-19 真机实测确认）
+- **宿主机**：`XH410G-106-B0`（内网 IP `192.168.200.106`），`Intel(R) Core(TM) i9-14900K`（32 逻辑核），Linux `5.15.0-119-generic` x86_64，121 GiB RAM，32 GiB Swap；宿主机 Python `3.10.12`。
 - **容器 OS**：Ubuntu `22.04.5 LTS`（hostname `lsw_dev`）。
-- **加速器设备节点**：宿主机存在 `/dev/zxgpu`（`zxgpu.ko` 已加载），**不存在 `/dev/smi_ctrl`**（因 `smi_ctrl=0`）。历史真机日志显示设备可用显存约 **63.71 GiB**。
+- **加速器硬件与驱动（实测）**：
+  - PCIe 设备 `0000:06:00.0`：**Synopsys `vendor=0x16c3, device=0xabcd`**，**PCIe Gen5 x16（`32.0 GT/s × 16`）**，BAR2 `64 GiB`、BAR4 `2 GiB`。
+  - 已加载 `zxgpu.ko` `7.0.0.114`（`/dev/zxgpu`，`smi_ctrl=0` 无 `/dev/smi_ctrl`，`zx-smi` 报 `ZXML: Driver not loaded`）。
+  - 芯片型号 `chipModel=0x1009800`（`chipRevision=0x8005`），当前比特流实际激活 **`1 MP (get_mp_dim()==1) × 1 Cluster (multi_processor_count==1)`**，`warp_size=64`，`L2_cache_size=0`，`max_shared_memory=1,277,952 B`（1.22 MiB），实测 FPGA 主频 **`~5.0 MHz`**。
+  - 显存池：UMA `64.000 GiB`（`free=63.928 GiB`）+ 2 个 32 GiB NUMA 池；因 `mpCount==1`，`pnm_alloc(..., use_pnm=True)` 在 UMD 被拒绝。详尽真机微基准与端到端实测数据见 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)。
 
 ### 5.2 容器内 CLI 工具可用性速查（含 Conda `dev` 与 SDK `bin`）
 

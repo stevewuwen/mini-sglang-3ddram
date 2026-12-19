@@ -115,8 +115,10 @@ def _rmsnorm_zixia(
     zixia_rms = _get_zixia_rmsnorm(x)
     if zixia_rms is None:
         return _rmsnorm_cpu(x, weight, eps, out=out)
-    # zxcompute rms_norm requires contiguous input (ignores non-contiguous strides on 3D QK-norm views).
-    res = zixia_rms(x.contiguous(), weight.contiguous(), eps)
+    # zxcompute 988fcbbe+ rms_norm handles contiguous & non-contiguous 2D/3D views directly
+    # via Async DMA + VIP SRAM, avoiding slow D2D copy_() calls.
+    w_in = weight if weight.is_contiguous() else weight.contiguous()
+    res = zixia_rms(x, w_in, eps)
     if out is not None:
         out.copy_(res)
         return out
@@ -156,10 +158,33 @@ class RMSNormFused(BaseOP):
         if x.device.type == "zixia" and _get_zixia_rmsnorm(x) is not None:
             if residual is None:
                 return _rmsnorm_zixia(x, self.weight, self.eps), x
-            h = (x.float() + residual.float()).to(residual.dtype)
-            residual.copy_(h)
-            _rmsnorm_zixia(h, self.weight, self.eps, out=x)
-            return x, residual
+            # Phase-Adaptive No-L2 Fusion Dispatch (empirical Async-DMA vs CC crossover law):
+            # - Small M*N (decode): Triton FusedAddRMSNorm eliminates intermediate DRAM pass
+            #   and saves ~1.32x HW cycles / ~3.53x wall time.
+            # - Large M*N (prefill): add + native Async-DMA rms_norm preserves VIP SRAM +
+            #   Async DMA bandwidth, avoiding ~4.72x cycle degradation from CC-direct Triton.
+            from minisgl.utils import (
+                get_zixia_topology,
+                zixia_add_rmsnorm_threshold,
+                zixia_triton_fusion_enabled,
+            )
+
+            if (
+                x.dtype == torch.float16
+                and x.ndim == 2
+                and x.shape[1] <= 8192
+                and zixia_triton_fusion_enabled()
+                and get_zixia_topology().has_triton
+                and x.numel() <= zixia_add_rmsnorm_threshold()
+            ):
+                from minisgl.kernel.triton.zixia_fused import triton_fused_add_rmsnorm
+
+                return triton_fused_add_rmsnorm(x, residual, self.weight, self.eps)
+
+            # Return freshly produced (normed_h, h) without residual.copy_(h) or x.copy_(res),
+            # completely eliminating hal.cpp:8302 contiguous D2D copy_() (0.60 MB/s MMIO cliff).
+            h = x + residual
+            return _rmsnorm_zixia(h, self.weight, self.eps), h
 
         if not x.is_cuda:
             if residual is None:

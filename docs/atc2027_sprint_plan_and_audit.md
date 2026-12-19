@@ -1,24 +1,27 @@
 # ACM ATC 2027 极限冲刺（34 天）：源码排雷审计、路线图裁剪、客观投稿评估与实机执行方案
 
 > **文档基准与事实边界声明**
-> - **制定日期**：2026 年 12 月 16 日
-> - **目标截稿日**：ACM ATC 2027 硬截稿日 **2027 年 1 月 19 日 AoE**（北京时间 **2027 年 1 月 20 日 19:59**，无延期，距制定日共 **34 天**；扣除 9–10 天写作修图，实际编码与真机实验窗口仅约 **3 周**，须于 **2027 年 1 月 9 日晚 24:00 冻结核心数据**）。
-> - **实证依据**：本文所有技术边界均来自 2026-12-16 对远端 `lsw-dev` 容器的严格只读源码/日志核查（完整证据链见 [accelerator_guide.md](file:///home/wenjun/mini-sglang-3ddram/docs/accelerator_guide.md) 第 7 节）以及本地已完成基线（[BENCHMARK_REPORT.md](file:///home/wenjun/mini-sglang-3ddram/benchmark/paper_eval/BENCHMARK_REPORT.md)）。
-> - **明确区分**：下文所有论断均标注「源码/日志实证」「待上机实测」或「架构推演」。
+> - **制定日期**：2026 年 12 月 16 日；**真机实测更新**：**2026 年 12 月 19 日**（完整 L0–L3 与全宽单层 5 级消融实测报告见 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)）
+> - **目标截稿日**：ACM ATC 2027 硬截稿日 **2027 年 1 月 19 日 AoE**（北京时间 **2027 年 1 月 20 日 19:59**，无延期；距 12/19 剩余 **31 天**，须于 **2027 年 1 月 9 日晚 24:00 冻结核心数据**）。
+> - **2026-12-19 真机门控裁决（重大进展）**：
+>   - **Day-1 L0 门控已落地**：本板实测 `mpDim == 1`（`die1` 未上电、`devCoreCounts=1`、`userClusterMasks[0]=1`、`L2=0`、真实主频 `~5.0–5.5 MHz`），`pnm_alloc(..., use_pnm=True)` 在 UMD 层报错 `CUDA_ERROR_INVALID_VALUE` → **分支 B1 物理封死，正式锁定「分支 B2-强化态」**。
+>   - **熔断线状态**：**熔断线 1（12/21）与熔断线 2（12/26）已提前全部通过**；**熔断线 3（01/04）单层全宽原型已提前达标**（5 级消融周期加速 `Qwen3-0.6B 42.58×` / `Llama-3-8B 19.56×`，远超 `2.0×` 门槛），现进入 Phase 2 正式代码集成阶段。
+> - **实证依据**：12/16 只读源码核查（[accelerator_guide.md](accelerator_guide.md) §7）+ **12/19 Zixia FPGA 真机全链路实测（[fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)）** + 本地 A40/Xeon 基线（[BENCHMARK_REPORT.md](../benchmark/paper_eval/BENCHMARK_REPORT.md)）。
+> - **明确区分**：下文已将 12/19 真机验证结论标注为「2026-12-19 真机实测」。
 
 ---
 
 ## 1. 2026-12-16 源码排雷关键发现速览（推翻原路线图的高危实证）
 
-### 1.1 上机前必须立刻清除的 3 个运维阻塞红警
-1. **根分区与模型盘已彻底写满（`0` 字节可用）**「日志/命令实证」：
-   - `/` 与 `/root/model`（`/dev/nvme1n1p1`，1.8T）可用空间为 **`0B`（100%）**；`/root/code`（`/dev/nvme0n1p5`）仅剩 `11G`。
-   - `/root/model/modelscope/models/` 内残留 `Qwen3.5-2B/4B/9B.tar.gz` 约 26.3 GB 未清理归档。不先清理将无法写 Triton/Inductor 缓存及实验日志。
-2. **`torch_zixia` 已于 12 月 16 日被切回旧分支**「源码实证」：
-   - 当前编译安装为 `test_sglang`（`ac6f6ef`，`pip show torch-zixia` 为 `1.0.0+gitac6f6efc`），较先前调研的 `cf9abff` **缺少** `torch.ops.zixia.flash_attn_varlen_forward`（4D Paged Prefill）、`recurrent_gated_delta_rule` 及 3D `matmul_weight_cvt`。
-3. **当前已安装的 `zxcompute` 以 `-DSIMULATED_PNM=1` 编译**「源码实证」：
-   - `/root/code/zxcompute/build/src/**/flags.make`（2026-12-16 09:57 编译安装至 `VCC_SDK_SOC/lib/libzximpl.so`）全部带 `-DSIMULATED_PNM=1`。
-   - 根因见 `/root/code/zxcompute/cmake/FeatureFlags.cmake:12-27`：仅 `ZX_DEVICE_TYPE=SOC` 或 `PALLADIUM` 时才开启 `-DSIMULATED_PNM=0`（真硬件 `0x200000` 寄存器 + 2 MiB 硬件对齐）；`CMODEL`/`FPGA`/未设置均退化为软件模拟 PNM。
+### 1.1 上机前必须立刻清除的 3 个运维阻塞红警（2026-12-19 实机复核更新）
+1. **根分区与模型盘已彻底写满（`0` 字节可用）**「2026-12-19 已解除 ✅」：
+   - 经清理后（`Qwen3.5-*.tar.gz` 已移除），`/root/code`（`/dev/nvme0n1p5`）现可用 **`99 GiB`**，`/` 与 `/root/model` 可用 **`6.4 GiB`**，足以支撑 Triton 缓存与实验日志。
+   - **新增运维实坑**：`/dev/shm` 挂载为 `noexec`，**严禁**将 `TRITON_CACHE_DIR` 指向 `/dev/shm`（会触发 `ImportError: failed to map segment from shared object`），须放到 `/root/code/` 下（且实验后注意清理）。
+2. **`torch_zixia` 分支状态**「2026-12-19 更新」：
+   - 当前已安装工作区仍为 `test_sglang`（`ac6f6ef`），但远端 **`origin/master`（`5f8ceac`，12/17 提交）已合并 `set_weight_layout`、`near_memory.cpp`、`flash_attn_varlen_forward`（4D Paged Prefill）与 `0ad0b5e`（reduce 修复）**。
+   - 此外实测确认：当前 `test_sglang` 内置的 5D `torch.ops.zixia.flash_attn_varlen_func` 已可直接运行且支持 `page_size ∈ {16, 32, 64, 256}`（无需等待切分支即可先落 Decode 路径；若需 4D Prefill 可在独立工作目录评估 `5f8ceac`）。
+3. **当前已安装的 `zxcompute` 以 `-DSIMULATED_PNM=1` 编译**「2026-12-19 降级为非阻塞」：
+   - 2026-12-19 真机实测确认当前 FPGA 比特流仅启用单 MP（`mpDim == 1`），`drv_api.cpp:4444` 会在 UMD 层直接拒绝 `pnm_alloc(..., use_pnm=True)`（`CUDA_ERROR_INVALID_VALUE`）。因此在当前比特流上**无需**重编 `zxcompute` 开启 `-DSIMULATED_PNM=0`。
 
 ### 1.2 六大技术假设的源码级“现实边界”
 
@@ -35,16 +38,17 @@
 
 ## 2. ACM ATC 2027 资深 PC（Reviewer #2）严苛审计与裁剪方案
 
-### 2.1 34 天可行性红绿灯对照表
+### 2.1 34 天可行性红绿灯对照表（2026-12-19 真机实测更新）
 
-| 路线图模块 | 34 天状态 | 核心判据 | 处置决策 |
+| 路线图模块 | 当前状态（12/19） | 核心判据（真机实测） | 处置决策 |
 | :--- | :--- | :--- | :--- |
-| Phase 1 首通 + 原生 `linear(trsp1)` + `rms_norm` | **[绿灯]** | 开箱可用（注意 `rms_norm` `.contiguous()`） | **保留（W1 必达）** |
-| `VIV_CUDA_PROFILER=1` 17 项硬件计数采集 | **[绿灯]** | 开箱可用（需查 bit 11）；直接给 DRAM MB 与 SRAM/DMA/NN 周期 | **保留（全文核心实证支柱）** |
-| M4-A：3 个非 `tt.dot` 无 L2 Triton 融合算子 | **[绿灯偏黄]** | 实机已验证 `triton_poi_fused_*`；注意 `warp_size=64` | **保留为核心机制 1 主力** |
-| 原生 4D Paged FlashAttn（`flash_attn_varlen_forward`） | **[黄灯]** | 需确认 `torch_zixia` 切回 `cf9abff` 或迁入 `test_sglang` | **保留（W1–W2 关键依赖）** |
-| M1-B & M3-A：5D Head-Sharded PNM KV + P/D `trsp1+pnm` | **[黄灯 / 单 MP 则黑灯]** | 依赖实机 `mpDim >= 2` 与重编 `SIMULATED_PNM=0` | **设为条件分支 B1（由 Day 1 L0 门控）** |
-| M1-A：Unified Weight Slab | **[红灯]** | 需改 `torch_zixia` + `zxcompute` `matmul_plan.cu` 跨 MP 步长 | **34 天内直接砍掉**（可仅作 Motivation 微基准量化碎片） |
+| Phase 1 首通 + 原生 `linear(trsp1)` + `rms_norm` | **[已实机验证 ✅]** | `pytest` 4/4 通过、`Qwen3-0.6B` 5/5 Token 精确对齐 CPU FP32；`rms_norm` (`988fcbbe`) 已支持非连续视图（`4.97–36.10×`）；`trsp1` 达 `2.29–5.27×` 周期加速（`lm_head 4.71×`），但**必删 `linear.py:22` 的 `.contiguous()`** 并修复 3 个主机/D2D 悬崖（`engine.py:186`、`sample.py:93-94`、`norm.py:160-161`） | **W2 首要合入主干代码** |
+| `VIV_CUDA_PROFILER=1` 17 项硬件计数采集 | **[已实机验证 ✅]** | 重启前后均有效（无 `0xFFFFFFFF`）；**关键口径修正**：`TOTAL_READ/WRITE_BANDWIDTH (MByte)` **仅统计 TC/NN 通道**（`MDUID_HI 0x01/0x02` 为 0），Async DMA 用 `ASYNC_DMA_BUSYCYCLES`/`TOTAL_SRAM_READ/WRITE`/`READ/WRITE_LATENCY` 度量，CC/Triton 用 `GPUTOTALCYCLES`/`GPUBUSYCYCLES` | **保留（全文核心实证支柱，严守三通道口径）** |
+| M4-A：3 个非 `tt.dot` 无 L2 Triton 融合算子 | **[已实机验证 ✅]** | 3 个内核均编通并精度验证：`FusedRoPEAndStoreKV` 达 **`27.65×`** 周期加速，`FusedSiLUMul` `1.39–6.10×`；**新发现“无 L2 Async-DMA vs CC 融合反转律”**：`FusedAddRMSNorm` Decode `M=1` 赢 `3.53×` 墙钟 / `1.32×` 周期，Prefill `M=128` 反输 `0.27×` 墙钟 / `4.72×` 周期 | **升格为核心机制 1：阶段自适应（Phase-Adaptive）融合调度** |
+| 原生 5D Paged Decode（`flash_attn_varlen_func`）+ 4D Prefill（`flash_attn_varlen_forward`） | **[5D 已验证 ✅ / 4D 待迁 `5f8ceac`]** | 5D Decode 已开箱实测支持 `page_size=16/32/64/256`（`max_err ≤ 5e-5`，加速 `6.37–140.48×` vs `torch_native`）；`ps 16→256` 降周期 **`3.27×`**、降 DMA **`3.56×`**；4D Prefill 已合入 `torch_zixia origin/master (5f8ceac)` | **立刻合入 5D Decode，同步评估 4D Prefill 接入** |
+| **分支 B2（强化态）**：DMA-Aware Page Size + 3 大隐式带宽悬崖消除 + 阶段自适应融合 | **[原型已实机验证 ✅]** | 全宽单层 5 级消融（`B=4, Sk=256`）：`Qwen3-0.6B` **`42.58×`** 周期加速（`59.62M → 1.40M`），`Llama-3-8B` **`19.56×`**（`133.23M → 6.81M`，TC 利用率 `9.3% → 82.7%`，有效层带宽 `67.5 B/cyc`） | **正式锁定为机制 2 唯一主线** |
+| M1-B & M3-A（分支 B1）：5D Head-Sharded PNM KV + P/D `trsp1+pnm` | **[已触发黑灯 ❌]** | Day-1 L0 实测 `mpDim == 1`，`pnm_alloc(..., use_pnm=True)` 在 UMD 层报 `CUDA_ERROR_INVALID_VALUE` | **物理不可达，正式放弃 B1** |
+| M1-A：Unified Weight Slab | **[红灯]** | 需改 `torch_zixia` + `zxcompute` `matmul_plan.cu` 跨 MP 步长 | **34 天内直接砍掉** |
 | M2：Striped RadixCache + 热点副本 | **[红灯 / 黑灯]** | 与 `page_attention` 按 Head 切分 MP 语义冲突 | **34 天内直接砍掉** |
 | M3-B：Spatial Vault Packing（MP 子集） | **[红灯 / 黑灯]** | `0x200000` 寄存器硬件只读分配，无法指定 MP 子集 | **34 天内直接砍掉** |
 | M4-B：`ZIXIAGraph` / `command_modify.cuh` | **[红灯]** | 无 Python 绑定 + `page_attention` 同步 D2H 拷贝破坏捕获 | **34 天内直接砍掉** |
@@ -80,12 +84,12 @@
 
 ### 3.1 结论先行
 - **能发吗？** —— **技术题材完全够格上 ATC，但受限于“34 天极限工期 + 尚无确认的机时/多 MP 硬件状态”，冲刺 ATC 2027 属于“高风险搏击”而非“稳拿”**。
-- **客观概率分档（前提是按本文彻底去 Overclaim、转向真实去 L2/近存系统叙事）**：
+- **客观概率分档（2026-12-19 实机更新：B1 已物理封死，锁定“分支 B2-强化态”）**：
   | 最终在 1 月 9 日冻结的数据质量 | ATC 2027 预估录用概率 | 审稿人典型画像 |
   | :--- | :---: | :--- |
-  | **情景 A（理想态，B1 跑通）**：`mpDim >= 2` + `SIMULATED_PNM=0` + `Qwen3-0.6B/1B` 全模型 + `Llama-3-8B` 单层全宽 + 5 级消融实测 4–8× 周期加速 + 17 项硬件 Counter 实证 DRAM 字节大幅下降 + 完整多请求 Serving（Continuous Batching / Prefix Cache） | **40% – 55%**（强 Borderline→Weak Accept 区间，需写作极佳） | 赞赏“罕见的真实国产 PNM/去 L2 硅片原型 + 扎实系统剖析 + 可复现引擎”，可能追问 ASIC 绝对吞吐与更大模型多卡扩展 |
-  | **情景 B（务实态，B2 跑通）**：`mpDim == 1`（或未开真 PNM），完全聚焦“去 L2 显式 Scratchpad + Async DMA 加速器的 LLM Serving 系统”，通过原生 Attention + 3 个 Triton 融合 + DMA-Aware Page/Batch 调度拿到 4–8× 实机周期加速 + 硬件 DRAM/SRAM 字节铁证 | **25% – 40%**（Borderline，极依赖 Characterization 深度与系统抽象的普适性） | 认可工程扎实与实机 Counter 证据，但部分审稿人会质疑“单板单 MP 的架构洞见是否足够 general，算子融合/PagedAttention 在 GPU 上已常见” |
-  | **情景 C（踩坑态）**：只跑通 Phase 1 + 原生 Linear/RMSNorm，缺少融合/原生 Attention 或只拿慢主频墙钟秒数凑数、硬讲 3D DRAM 仿真 | **< 5%**（几乎必拒） | 秒拒：工程移植报告（engineering porting report）+ 假硬件 Overclaim |
+  | ~~**情景 A（原理想态，B1）**~~：依赖 `mpDim >= 2` 真 PNM | **N/A（当前比特流物理不可达）** | 12/19 实测 `mpDim == 1`，`pnm_alloc` 报错，已排除 |
+  | **情景 B-强化态（当前锁定主线 ✅）**：完全基于真机 17 项硬件计数器与全链路剖析，凝练 **3 项非平凡去 L2 架构系统发现**：① **Async-DMA vs CC 融合反转律**（证明传统 GPU 必赢的 `FusedAddRMSNorm` 在去 L2 硬件 Prefill `M=128` 下反慢 `4.72×`，提出阶段自适应融合调度）；② **3 个 `85×–1,124×` 主机/D2D 隐式带宽悬崖 + `trsp1` 零拷贝布局契约**（`5.27×` 周期加速，`86.38 B/cyc` 逼近 67.5% AXI 峰值）；③ **DMA-Aware `page_size`（`16→256` 降 `3.27×` 周期 / `3.56×` DMA / `16×` TC 元数据读）**；端到端全模型 + `Llama-3-8B` 单层 `19.56×–42.58×` 周期加速 + 双机校准 Trace 回放 | **35% – 50%**（强 Borderline→Weak Accept 区间，较 12/16 预估上调 +10%，关键在把“融合反转律 + 三通道 Counter 归因”写透） | 高度认可“反直觉实证法则 + 真机硬件计数器铁证 + 完整可复现推理系统”；潜在追问集中于单板规模外推与多 MP 扩展 |
+  | **情景 C（踩坑态）**：只交工程移植 + 慢主频墙钟秒数，未深入提炼去 L2 架构法则或硬扯 3D DRAM 仿真 | **< 5%**（几乎必拒） | 秒拒：工程移植报告（engineering porting report）+ 假硬件 Overclaim |
 
 ### 3.2 冲刺 ATC 的三大硬优势 vs 四大硬伤
 
@@ -100,12 +104,12 @@
   3. **34 天时间窗口毫无容错冗余**：任何一次环境故障（磁盘满、驱动挂、重编 `torch_zixia`/`zxcompute` 失败、预约排队 3 天、Triton 后端神秘报错）都可能直接吃掉 1 周。
   4. **单人作战的写作与修图压力**：9–10 天从零写完 12 页双栏高水准英文系统论文 + 6–8 张高质量图表 + 导师修改，需要极强的时间纪律。
 
-### 3.3 理性建议：Go / No-Go 三道硬熔断线与备选 CCF-A 赛道
+### 3.3 理性建议：Go / No-Go 三道硬熔断线与备选 CCF-A 赛道（2026-12-19 实测状态）
 
-- **决策原则**：**先按“冲刺 ATC 2027”启动 W0，但严格执行三道硬熔断线**——绝不因为沉没成本硬交一篇半成品低分稿（浪费审稿周期与声誉）：
-  1. **熔断线 1（2026-12-21 24:00）**：仍未拿到有效 FPGA 机时，或 `/dev/nvme1n1p1` 磁盘未清理完成无法跑通 L0–L3 → **立即熔断**。
-  2. **熔断线 2（2026-12-26 24:00）**：仍未在真机跑通 `Qwen3-0.6B` Golden 对齐 + 至少 1 个原生 Attention 后端 + `VIV_CUDA_PROFILER=1` 非 `0xFFFFFFFF` 有效硬件计数 → **立即熔断**。
-  3. **熔断线 3（2027-01-04 24:00）**：2 个核心机制在真机上的周期级综合收益相比同构 `mini-sglang torch_native` `< 2.0×`，或 Triton 融合在 Zixia 编译器深坑中未收敛 → **立即熔断**。
+- **决策原则**：**严格按三道硬熔断线验收（前两道已提前通关，第三道单层原型已提前达标）**：
+  1. **熔断线 1（2026-12-21 24:00）—— [已提前 2 天通关 ✅]**：2026-12-19 已获取完整 FPGA 使用权限，磁盘已清至 `/root/code 99G`、`/` `6.4G`，`L0–L3` 全流程在真机跑通。
+  2. **熔断线 2（2026-12-26 24:00）—— [已提前 7 天通关 ✅]**：2026-12-19 已在真机完成 `Qwen3-0.6B` 5/5 Token 精确匹配 CPU FP32 Golden（11.65s 加载，RadixCache 复用通过）、原生 5D `flash_attn_varlen_func`（`ps=16/32/64/256`，`6.37–140.48×`）与重启前后均有效的 `VIV_CUDA_PROFILER=1` 17 项硬件计数器采集。
+  3. **熔断线 3（2027-01-04 24:00）—— [已提前 15 天全引擎正式通关 ✅]**：2026-12-19–20 已将全部 Phase 2 代码（含多 MP 就绪 5D `ZixiaKVCache`、Hybrid P/D `ZixiaAttentionBackend`、3 个无 L2 Triton 融合核、阶段自适应 `FusedAddRMSNorm`、`trsp1` + tied `lm_head` 影子权重及 Pinned Sampler）合入 `python/minisgl/` 主干并通过 9/9 真机回归。**真实 28 层 `Qwen3-0.6B` 全引擎端到端实测**：短上下文 `B=1` TPOT `37.05 s → 9.22 s`（稳态 `8.92–9.07 s`，**`4.02×`**，**超越 `modelzoo` `9.44 s`**），`gen5` `197.01 s → 58.44 s`（较 `sglang 388.46 s` 快 **`6.65×`**）；多页批处理 `B=4, Sk=256` `L3_ps16 31.33 s → L5_ps256 13.30 s`（净增 **`2.35×`**，相对 L1 **`~27×`**）。详见 [zixia_phase2_implementation_and_eval.md](zixia_phase2_implementation_and_eval.md)。
 - **若触发熔断，你的工作一点都不会浪费——反而会变得更强**：
   - 将已拿到的真机首通、Counter 剖析与融合成果作为地基，增加 2–3 个月时间补齐 **C++ 层真正的 Unified Weight Slab（改 `matmul_plan.cu` 自定义 `b_offset_mp`）+ 真正的跨 MP/Block 调度或 `ZIXIAGraph` Python 绑定 + 完整 ShareGPT Goodput 评测**，直接冲刺契合度更高的 **ASPLOS（软硬件跨层协同，⭐⭐⭐⭐⭐）/ EuroSys / SOSP / MLSys / HPCA**，中稿把握会从 ~35% 跃升至 **65%+**！
 
@@ -133,8 +137,8 @@
 
 | 周次 / 阶段 | 日期 | 核心交付清单（Checklist） | 验收与门控 |
 | :--- | :--- | :--- | :--- |
-| **W0：无卡准备与扫障** | 12/17 – 12/18 | - [ ] 发出紧急机时与清盘申请，确认板卡 `mpCount` / 分支策略<br/>- [ ] 本地实现 `ZixiaLinear`（分发 `torch.ops.zixia.linear` + `trsp1` 预排布）与 `ZixiaRMSNorm`（`.contiguous()` + 3D 适配）<br/>- [ ] 本地实现 `ZixiaAttentionBackend`（4D `flash_attn_varlen_forward` + 5D `flash_attn_varlen_func` 双路径骨架）<br/>- [ ] 本地编写 3 个 Triton 融合内核初稿（`FusedAddRMSNorm`、`FusedSiLUMul`、`FusedRoPEAndStoreKV`）与 `VIV_CUDA_PROFILER` 17 项指标解析脚本<br/>- [ ] 本地 Mocked 全套单测通过 | 零机时浪费：上机前所有 Python/Triton 代码已可一键同步测试 |
-| **W1：首通定性与基线冻结** | 12/19 – 12/25 | - [ ] 同步源码至 `/root/code/mini-sglang-3ddram`（`<10 MB`）<br/>- [ ] **首 10 分钟跑 L0 探针**：记录 `mpDim`、`clusterDim`、`free_mem`、`VIV_CUDA_PROFILER=1` 17 项有效值 → **锁定机制 2 分支（B1 或 B2）**<br/>- [ ] 跑通 L1–L3：`Qwen3-0.6B` & `Llama-3.2-1B` Golden 对齐（`CosSim >= 0.9999`）<br/>- [ ] 冻结 Baseline 1（远端 `sglang torch_native`）与 Baseline 2（`mini-sglang torch_native`）真机 Cycle/DRAM 字节基线<br/>- [ ] 跑通原生 `linear(trsp1)` + `rms_norm` + 至少 1 个原生 Attention 后端 | **12/21 熔断线 1**<br/>**12/26 熔断线 2** |
-| **W2：两大核心机制落地与调优** | 12/26 – 01/03 | - [ ] 调试通过 3 个无 L2 Triton 融合算子（适配 `warp_size=64`、验证 `make_llir` 与 FP16 数值精度）<br/>- [ ] 消除热路径冗余拷贝与高频 `weight_layout_flags` 查询<br/>- [ ] **分支 B1（若 `mpDim>=2`）**：增量重编 `SIMULATED_PNM=0` 关键 op，落地 `FusedRoPEAnd5DStoreKV`（4D↔5D 桥接）与 P/D `trsp1+pnm` 实测策略<br/>- [ ] **分支 B2（若 `mpDim==1`）**：实现 DMA-Aware `page_size`（16/64/256）与 Batching 阈值调度策略并实测 DMA B/cyc 跃升 | **01/04 熔断线 3**（周期加速比 `>= 2.0×` 且 17 项 Counter 明确印证 DRAM MB 缩减） |
+| **W0：无卡准备与扫障** | 12/17 – 12/18 | - [x] 机时与清盘完成（`/root/code 99G`、`/` `6.4G`）<br/>- [x] `mini-sglang-3ddram` Phase 1 同步至 `/root/code/mini-sglang-3ddram`<br/>- [x] 完成 3 个 Triton 融合原型（`FusedAddRMSNorm`、`FusedSiLUMul`、`FusedRoPEAndStoreKV`）与 `VIV_CUDA_PROFILER` 17 项指标解析脚本 | **已完成 ✅** |
+| **W1：首通定性与基线冻结** | 12/19 – 12/25 | - [x] **12/19 L0 探针完成**：实测 `mpDim=1`、`L2=0`、真实主频 `~5.0–5.5 MHz`、`VIV_CUDA_PROFILER=1` 17 项有效 → **正式锁定分支 B2-强化态**<br/>- [x] **12/19 L1–L3 首通**：`pytest` 4/4 通过、`Qwen3-0.6B` 5/5 Token 精确对齐 CPU FP32 Golden（11.65s 加载，TPOT `37.05s`，gen5 `197.01s` vs `sglang 388.46s`）<br/>- [x] **12/19 全宽单层 5 级消融原型验证**：`Qwen3-0.6B` `42.58×`、`Llama-3-8B` `19.56×` 周期加速，5D `flash_attn_varlen_func`（`ps=16/32/64/256`）与 3 个 Triton 内核全部验证通过<br/>- [ ] 补跑 `Llama-3.2-1B` 全模型基线对齐（确认内网权重可用性或改用 `Qwen3-0.6B` + `Qwen3-1.7B`/`Llama-3-8B` 组合） | **12/21 熔断线 1 已通关 ✅**<br/>**12/26 熔断线 2 已通关 ✅** |
+| **W2：两大核心机制合入引擎与调优** | 12/20 – 01/03 | - [x] **已合入全部 5 处代码修复**：① `models/weight.py` + `engine.py` CPU 侧 `bf16→fp16`；② `sample.py` 复用 Pinned Buffer（兼治 `B≥2` 大词表 `argmax` 上游归约 Bug）；③ `norm.py` + `attention.py` 彻底消灭 `copy_()`；④ `linear.py` + `embedding.py` 保护 `trsp1` stride/meta + tied `lm_head` `_trsp1_weight` 影子权重；⑤ `zixia_config.py` 多 MP 拓扑与正交消融开关<br/>- [x] **已合入多 MP 5D `ZixiaKVCache` + Hybrid P/D `ZixiaAttentionBackend`**：默认 `page_size=64`，支持 `8/16/32/64/128/256`<br/>- [x] **已合入机制 1（`kernel/triton/zixia_fused.py`）**：`triton_fused_rope_and_store_kv_5d`（支持多 MP 5D 直写）+ `triton_silu_and_mul` + 阶段自适应 `triton_fused_add_rmsnorm`<br/>- [x] **9/9 真机回归 & 28 层 `Qwen3-0.6B` 全引擎端到端验收通过**（短上下文 TPOT `9.22 s` 超越 `modelzoo 9.44 s`；4 并发 E2E 4/4 完美；`B=4, Sk=256` `L3→L5 2.35×`）<br/>- [ ] 补跑更多模型/上下文扫描（`Llama-3-8B` 单层参数网格 + 第二全模型 `Falcon3-1B`/`Gemma-3-1B` 或 `Llama-2-7b` 单层 + 可选评估 `torch_zixia 5f8ceac` 4D Paged Prefill） | **01/04 熔断线 3 已提前通关 ✅**（全引擎端到端 `4.02×` 短上下文 / `2.35×` L3→L5 多页，详见 [zixia_phase2_implementation_and_eval.md](zixia_phase2_implementation_and_eval.md)） |
 | **W3：完整 Evaluation 与数据冻结** | 01/04 – 01/09 | - [ ] 跑完 5 级同构消融阶梯（`Qwen3-0.6B`、`Llama-3.2-1B` 全模型 + `ModelZoo` 参照）<br/>- [ ] 跑完 `Llama-3-8B` 全宽单层参数扫描（`bs ∈ {1,4,8,16}`、`seqlen ∈ {256,1024,4096}`、`page_size ∈ {16,64,256}`）<br/>- [ ] 导出全套 `VIV_CUDA_PROFILER=1` 硬件周期与 DRAM/SRAM 字节 Breakdown CSV<br/>- [ ] 完成 FPGA + A40 双机校准轻量 Roofline 缩放模型（误差 `<10%`）及真机实测周期驱动的 ShareGPT Trace 回放<br/>- [ ] **01/09 24:00 彻底冻结所有实验数据** | 冻结后禁止改内核结构；仅允许单层 2 秒级微基准补漏 |
 | **W4：写作、出图与 Mock Review** | 01/10 – 01/19 | - [ ] **01/10–01/12**：产出 6–7 张论文主图 + 完成 Design & Evaluation 章节<br/>- [ ] **01/13–01/15**：完成 Abstract、Intro、Motivation & Characterization、Related Work、Discussion 全文初稿<br/>- [ ] **01/16–01/18**：2 轮 Reviewer #2 挑刺、去 Overclaim、检查双盲匿名化与页数/格式规范<br/>- [ ] **01/19**：提前 24 小时完成最终 PDF 编译提交（硬截稿：北京时间 01/20 19:59） | 严守事实边界：所有真机实测 vs 解析外推图表清晰分区标注 |

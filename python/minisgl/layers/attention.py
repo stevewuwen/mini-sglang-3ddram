@@ -47,6 +47,32 @@ class AttentionLayer(StateLessOP):
     def forward(self, qkv: torch.Tensor) -> torch.Tensor:
         ctx = get_global_ctx()
         q, k, v = qkv.split([self.qo_attn_dim, self.kv_attn_dim, self.kv_attn_dim], dim=-1)
+        if qkv.device.type == "zixia":
+            # Non-inplace 3D QK-Norm avoids slow D2D copy_() back into non-contiguous qkv slices.
+            if self.q_norm is not None:
+                q = self.q_norm.forward(q.view(-1, self.num_qo_heads, self.head_dim))
+            if self.k_norm is not None:
+                k = self.k_norm.forward(k.view(-1, self.num_kv_heads, self.head_dim))
+
+            attn_backend = ctx.attn_backend
+            if getattr(attn_backend, "supports_fused_rope_store_kv", False):
+                q, k = attn_backend.fused_rope_and_store_kv(
+                    positions=ctx.batch.positions,
+                    q=q,
+                    k=k,
+                    v=v,
+                    cos_sin_cache=self.rotary._cos_sin_cache,
+                    layer_id=self.layer_id,
+                    batch=ctx.batch,
+                )
+                o = attn_backend.forward(q, k, v, self.layer_id, ctx.batch, kv_already_stored=True)
+                return o.view(-1, self.qo_attn_dim)
+
+            q, k = self.rotary.forward(ctx.batch.positions, q, k)
+            q = q.view(-1, self.num_qo_heads, self.head_dim)
+            o = attn_backend.forward(q, k, v, self.layer_id, ctx.batch)
+            return o.view(-1, self.qo_attn_dim)
+
         if self.q_norm is not None:
             self.q_norm.forward_inplace(q.view(-1, self.num_qo_heads, self.head_dim))
         if self.k_norm is not None:

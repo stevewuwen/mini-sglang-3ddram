@@ -1,9 +1,9 @@
 # mini-sglang-3ddram 研究方案与阶段性进展总览
 
 > **文档说明与事实边界**
-> - **更新日期**：2026 年 12 月 17 日（基于仓库最新提交 `a0fe4f8`）
+> - **更新日期**：2026 年 12 月 19 日（基于仓库提交 `abea705` 及 **2026-12-19 Zixia FPGA 真机全栈实测**）
 > - **适用场景**：开题/中期汇报、导师沟通、顶会论文立项与工程研发总纲
-> - **实证依据**：所有性能数据来自本机隔离实测报告 [BENCHMARK_REPORT.md](../benchmark/paper_eval/BENCHMARK_REPORT.md) 与 [benchmark/cpu/RESULTS.md](../benchmark/cpu/RESULTS.md)；Zixia 软硬件细节来自源码只读审计 [accelerator_guide.md](accelerator_guide.md)、[atc2027_sprint_plan_and_audit.md](atc2027_sprint_plan_and_audit.md) 及 CMODEL 实跑验证 [test_zixia_cmodel.py](../tests/zixia/test_zixia_cmodel.py)。文中严格区分**已完成实测/已落地能力**、**解析投影**与**待上板验证机制**。
+> - **实证依据**：本地隔离实测报告 [BENCHMARK_REPORT.md](../benchmark/paper_eval/BENCHMARK_REPORT.md) 与 [benchmark/cpu/RESULTS.md](../benchmark/cpu/RESULTS.md)；**Zixia FPGA 真机全栈实测报告 [fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)**；Zixia 源码审计 [accelerator_guide.md](accelerator_guide.md)、[atc2027_sprint_plan_and_audit.md](atc2027_sprint_plan_and_audit.md) 及验证套件 [test_zixia_cmodel.py](../tests/zixia/test_zixia_cmodel.py)。文中严格区分**真机实测已落地成果**、**解析投影**与**中长期规划机制**。
 
 ---
 
@@ -85,9 +85,9 @@ flowchart TB
 
 | 阶段 / 路线 | 核心任务与交付目标 | 当前状态 |
 | :--- | :--- | :--- |
-| **Phase 1：全栈可移植闭环** | `PrivateUse1` 通用设备抽象、`--device zixia`、纯 PyTorch 离线 Radix、`safetensors` CPU 中转、无 `transformers` 本地加载、`torch_native` GQA、原生 `linear`/`rms_norm` 安全分发与 CMODEL 缺陷绕过 | **已完成**（本地 35 单测全绿 + Zixia CMODEL L0–L2 套件合入） |
-| **Phase 2：原生算子替换与去 L2 融合** | `matmul_weight_cvt(trsp1)` 权重预排布、基于 `HybridBackend` 的原生 P/D Attention、3 个面向 `1.22 MiB` VIP SRAM 的非 `tt.dot` Triton 融合微内核、消除热路径拷贝与高频 `weight_layout_flags` 查询 | **待预约 FPGA 真机执行** |
-| **Phase 3A：短期精简冲刺轨（ATC 2027，34 天裁剪版，零底层 C++ 侵入）** | 彻底去 3D DRAM Overclaim，聚焦 **去 L2 显式 Scratchpad + Async DMA（及近存分区）硬件约束下的 LLM Serving 系统**：<br/>• **机制 1（必做）**：No-L2 Scratchpad-Aware 执行流水线；<br/>• **机制 2（Day 1 `mpDim` 门控二选一）**：若 `mpDim >= 2` 且 `SIMULATED_PNM=0` 可用，做 **B1（Head-Sharded PNM 4D↔5D 桥接与 `trsp1+pnm` 协同）**；若 `mpDim == 1`，做 **B2（DMA-Aware Page/Batch 联合调度，跨越 3–5× CC/DMA 带宽悬崖）**。<br/>• 严格执行三道 Go/No-Go 硬熔断线（详见 [atc2027_sprint_plan_and_audit.md](atc2027_sprint_plan_and_audit.md)）。 | **方案与日程已定型，待清盘与机时确认** |
+| **Phase 1：全栈可移植闭环与真机首通** | `PrivateUse1` 通用设备抽象、`--device zixia`、纯 PyTorch 离线 Radix、`safetensors` CPU 中转、无 `transformers` 本地加载、`torch_native` GQA、原生 `linear`/`rms_norm` 安全分发与真实 FPGA L0–L3 端到端对拍 | **已完成（2026-12-19 真机实测全通 ✅）**：本地 35 单测全绿 + 真机 FPGA `test_zixia_cmodel.py` 4/4 全绿 + **L3 真实 28 层 `Qwen3-0.6B` 5/5 逐 token 对齐 CPU FP32 Golden**（`gen5=197.01s`，快于远端官版 `sglang` 近 2×） |
+| **Phase 2：原生算子替换、多 MP 就绪 5D KV 与去 L2 融合** | CPU 侧 `dtype` 转换、`trsp1+pnm` 布局（含 tied `lm_head` 影子权重）、多 MP 5D `ZixiaKVCache`、Hybrid P/D `ZixiaAttentionBackend`、3 个阶段自适应无 L2 Triton 融合核、消除 D2D `copy_()` 与 Pinned Sampler（兼治 `B≥2` 大词表 `argmax` 损坏） | **已全部合入主干并完成 28 层全模型真机验收（2026-12-19–20 ✅）**：`pytest` 9/9 全绿；28 层 `Qwen3-0.6B` 短上下文稳态 TPOT **`8.92–9.07 s`**（Mean `9.22 s`，**`4.02×`**，**反超 `modelzoo 9.44 s`**），`gen5 58.44 s`（较 `sglang 388.46 s` 快 **`6.65×`**）；`B=4, Sk=256` 28 层 Decode `L3→L5 2.35×`（`31.33 s → 13.30 s`）；详报告见 [zixia_phase2_implementation_and_eval.md](zixia_phase2_implementation_and_eval.md) |
+| **Phase 3A：短期精简冲刺轨（ATC 2027，分支 B2-强化态，零底层 C++ 侵入）** | 2026-12-19 真机 L0 探针确认当前比特流 `mpDim == 1`、`multi_processor_count == 1`、`~5.0 MHz`，**正式锁定分支 B2-强化态**：<br/>• **机制 1**：无 L2 字节阈值感知融合流水线（`FusedRoPE+StoreKV` `27.65×` 周期、`FusedSiLUMul` `6.10×`、`FusedAddRMSNorm` Decode Triton `3.53×` vs Prefill Async DMA `4.72×` 反转路由）+ 消除 3 大系统拷贝悬崖；<br/>• **机制 2（分支 B2）**：DMA-Aware `page_size` 与批调度协同（实证 `ps=16→256` 使 5D PA 周期降 `3.27×`、DMA 降 `3.56×`、TC 读降 `16×`）；<br/>• 三道熔断线已提前解除/达标（详见 [atc2027_sprint_plan_and_audit.md](atc2027_sprint_plan_and_audit.md)）。 | **分支 B2 已锁定并完成真机单层铁证，进入全模型集成与数据冻结期** |
 | **Phase 3B：中长期完整架构轨（VaultServe，6–9 月，冲 ASPLOS / MICRO / HPCA / EuroSys）** | 修改 `torch_zixia` / `zxcompute` C++ 底层，系统落地四大机制：<br/>• **M1**：Vault-Aligned Unified Weight Slab + 虚拟化 5D PNM KV Pool（消除 2 MiB 对齐碎片至 `<1%`）；<br/>• **M2**：Locality-Aware Striped RadixCache + 热点短前缀按需副本；<br/>• **M3**：Phase-Adaptive Dual-Affinity 调度路由；<br/>• **M4**：VIP SRAM 融合微流水线 + Device 侧命令热改复用；<br/>• 结合 Ramulator 2.0 3D DRAM 垂直键合仿真与稀疏 MoE 专家放置扩展（详见 [zixia_fpga_porting_and_paper_roadmap.md](zixia_fpga_porting_and_paper_roadmap.md)）。 | **中长期架构路线图已定型** |
 
 ### 3.3 “双层验证”评测范式（破解 FPGA 慢主频软肋）
@@ -214,11 +214,21 @@ flowchart TB
 - **3D DRAM Decode 吞吐上限解析投影（`bs=16, ctx=4096`, FP16）**：
   - `Llama-3-8B`（KV 读占 `36.4%`）：Xeon 上限 `44.0` → A40 上限 `375.8` → H100 `2271.3` → Zixia-4MP (4 TB/s) `2777.0` → 3D-DRAM 8V/16V **`5554.1 / 11108.1 tok/s`**；
   - 整体上，8–16 TB/s 垂直键合 3D DRAM 相对实测 A40 可提供 **`14.8×–29.6×`** Decode 吞吐上限跃迁，相对 H100 HBM3 仍具 **`2.4×–4.9×`** 带宽优势。
-- **待完成的最终真机实证**：远端 Zixia FPGA 真机 L0–L4 全模型与 `Llama-3-8B` 全宽单层 5 级消融及 `VIV_CUDA_PROFILER=1` 17 项硬件计数器 DRAM/SRAM 字节实测，正待预约上板与磁盘清理后执行。
+### 6.7 Zixia FPGA 真机全栈实测结果（2026-12-19 实测，详表见专项报告）
+- **硬件规格与带宽谱实测**：本机实装 PCIe Gen5 x16（Synopsys `0x16c3:0xabcd`）、`1 MP × 1 Cluster @ ~5.0 MHz`、`64 GiB` 显存、`L2=0`、`VIV_CUDA_PROFILER=1` 17 项硬件计数有效。实测揭示三大隐藏系统悬崖：Pageable D2H `0.29 MB/s` vs Pinned D2H `219.7 MB/s`（**`363×–750×`**）、连续 D2D `copy_` `0.60 MB/s` vs CC `51.3 MB/s` / TC `trsp1` **`378.5 MB/s`（`75.7–86.4 B/cycle` = 67.5% AXI 理论峰值）**、设备侧 `bf16→fp16` 转换慢 CPU **`1,124×`**。
+- **L0–L3 端到端真机闭环**：`tests/zixia/test_zixia_cmodel.py` **4/4 全绿**（`71.79 s`）；L3 真实 28 层 `Qwen3-0.6B` 采用 CPU-cast 加载仅需 **`11.65 s`**（`1.241 GiB`），TTFT `47.08 s`、TPOT `37.05 s`、`gen5 = 197.01 s`（快于远端官版 `sglang` `388.46 s` 近 **2×**），生成 `[12095, 13, 576, 6722, 315]`（`' Paris. The capital of'`）与 CPU FP32 Golden **5/5 = 100% 精确一致**。
+- **核心机制真机硬件周期实证（`B=4, Sk=256`）**：
+  - **无 L2 融合与反转定律**：`FusedRoPEAndStoreKV` 硬件周期提速 **`27.65×`**（14→1 kernel，`0.00000` 误差）；`FusedSiLUMul` 提速 **`1.39×–6.10×`**；`FusedAddRMSNorm` 实证 Decode 小批 Triton 胜 `3.53×` 墙钟 / `1.32×` 周期，而 Prefill 大批原生 Async DMA `rms_norm` 反胜 Triton **`4.72×` 周期**。
+  - **DMA-Aware 页大小红利**：5D `flash_attn_varlen_func` 较 `torch_native` 提速 **`6.37×–140.48×`**（误差 `≤5e-5`）；仅将 `page_size` 从 `16 → 64 → 256` 就使总周期降 **`3.27×`**、`ASYNC_DMA_BUSYCYCLES` 降 **`3.56×`**、TC 读流量降 **`16×`**。
+  - **全宽单层 5 级消融**：`Qwen3-0.6B` 硬件周期从 `59.62M → 1.40M`（**`42.58×` 周期 / `32.81×` 墙钟**，L3→L5 净增 **`3.24×`**）；`Llama-3-8B` 从 `133.23M → 6.81M`（**`19.56×` 周期 / `19.27×` 墙钟**，TC 利用率 `nnC/busyC` 从 **`9.3% → 82.7%`**，层有效带宽 **`67.5 B/cycle`**）。
+
+  - **Phase 2 主干全模型端到端验收（2026-12-20）**：全部多 MP 就绪 Phase 2 改造已合入 `python/minisgl/` 并通过 **9/9 真机回归**；真实 28 层 `Qwen3-0.6B` 全模型短上下文稳态 TPOT 降至 **`8.92–9.07 s`**（Mean `9.22 s`，较 Phase 1 `37.05 s` 快 **`4.02×`**，反超官方静态图 `modelzoo 9.44 s`），`gen5` 降至 **`58.44 s`**（较官方 `sglang 388.46 s` 快 **`6.65×`**），5/5 Token 100% 精确一致；4 并发 E2E Serving（France/Germany/Japan/Italy）4/4 完美输出；`B=4, Sk=256` 完整 28 层 Decode `L3_ps16 31.33 s → L4_ps16 23.60 s → L5_ps64 15.02 s → L5_ps256 13.30 s`（净增 **`2.35×`**，折合 **`3.33 s/tok`**）。
 
 ---
 
 ## 七、相关仓库文档与代码索引
+- **Zixia FPGA Phase 2（多 MP 就绪）代码合入与全模型验收报告（2026-12-20 新建）**：[docs/zixia_phase2_implementation_and_eval.md](zixia_phase2_implementation_and_eval.md)
+- **Zixia FPGA 真机全栈探索与实测报告（2026-12-19 新建）**：[docs/fpga_empirical_exploration_report.md](fpga_empirical_exploration_report.md)
 - 硬件全栈调研与源码排雷：[docs/accelerator_guide.md](accelerator_guide.md)
 - FPGA 环境连接与安全红线：[docs/how_to_connect_to_fpga.md](how_to_connect_to_fpga.md)
 - 全栈移植 Runbook 与中长期论文路线图：[docs/zixia_fpga_porting_and_paper_roadmap.md](zixia_fpga_porting_and_paper_roadmap.md)

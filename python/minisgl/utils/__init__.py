@@ -22,6 +22,22 @@ from .torch_utils import (
     should_pin_memory,
     torch_dtype,
 )
+from .zixia_config import (
+    ZIXIA_DEFAULT_ADD_RMSNORM_THRESHOLD,
+    ZIXIA_PNM_ALIGN_BYTES,
+    ZIXIA_SUPPORTED_PAGE_SIZES,
+    ZixiaTopology,
+    convert_zixia_linear_weight,
+    get_zixia_topology,
+    get_zixia_weight_layout_flags,
+    prepare_model_weights_for_zixia,
+    reset_zixia_topology_cache,
+    zixia_add_rmsnorm_threshold,
+    zixia_default_page_size,
+    zixia_pnm_enabled,
+    zixia_triton_fusion_enabled,
+    zixia_trsp1_enabled,
+)
 
 __all__ = [
     "cached_load_hf_config",
@@ -54,4 +70,18 @@ __all__ = [
     "ZmqSubQueue",
     "ZmqAsyncPushQueue",
     "ZmqAsyncPullQueue",
+    "ZIXIA_PNM_ALIGN_BYTES",
+    "ZIXIA_SUPPORTED_PAGE_SIZES",
+    "ZIXIA_DEFAULT_ADD_RMSNORM_THRESHOLD",
+    "ZixiaTopology",
+    "get_zixia_topology",
+    "reset_zixia_topology_cache",
+    "zixia_trsp1_enabled",
+    "zixia_pnm_enabled",
+    "zixia_triton_fusion_enabled",
+    "zixia_add_rmsnorm_threshold",
+    "zixia_default_page_size",
+    "get_zixia_weight_layout_flags",
+    "convert_zixia_linear_weight",
+    "prepare_model_weights_for_zixia",
 ]

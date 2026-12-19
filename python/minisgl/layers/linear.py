@@ -5,23 +5,35 @@ from typing import List
 import torch
 import torch.nn.functional as F
 from minisgl.distributed import DistributedCommunicator, get_tp_info
-from minisgl.utils import div_even
+from minisgl.utils import div_even, get_zixia_weight_layout_flags
 
 from .base import BaseOP
 
 
 def linear_forward(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    weight_preconverted: bool | None = None,
 ) -> torch.Tensor:
     if x.device.type == "zixia" and x.dtype in (torch.float16, torch.bfloat16):
         zixia_ops = getattr(torch.ops, "zixia", None)
         zixia_linear = getattr(zixia_ops, "linear", None) if zixia_ops is not None else None
         if zixia_linear is not None:
-            return zixia_linear(
-                x.contiguous(),
-                weight.contiguous(),
-                bias.contiguous() if bias is not None else None,
-            )
+            x_in = x if x.is_contiguous() else x.contiguous()
+            # NEVER call .contiguous() on trsp1/pnm converted weights: matmul_weight_cvt
+            # returns logical stride (1, N) + ZixiaBackendMeta, and .contiguous() would
+            # scramble the [K/16, N, 16] buffer and strip metadata.
+            if weight_preconverted is True or weight.is_contiguous():
+                w_in = weight
+            elif weight_preconverted is False:
+                w_in = weight.contiguous()
+            else:
+                is_trsp1, is_pnm = get_zixia_weight_layout_flags(weight)
+                w_in = weight if (is_trsp1 or is_pnm) else weight.contiguous()
+            b_in = None if bias is None else (bias if bias.is_contiguous() else bias.contiguous())
+            return zixia_linear(x_in, w_in, b_in)
     return F.linear(x, weight, bias)
 
 
@@ -42,9 +54,16 @@ class _LinearTPImpl(BaseOP):
         self.local_output_size = local_osize
         self.weight = torch.empty(local_osize, local_isize)
         self.bias = torch.empty(local_osize) if has_bias else None
+        self._weight_is_trsp1 = False
+        self._weight_is_pnm = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return linear_forward(x, self.weight, self.bias)
+        return linear_forward(
+            x,
+            self.weight,
+            self.bias,
+            weight_preconverted=(self._weight_is_trsp1 or self._weight_is_pnm),
+        )
 
 
 class LinearReplicated(_LinearTPImpl):
@@ -115,7 +134,12 @@ class LinearOProj(_LinearTPImpl):
         super().__init__(full_isize, full_osize, local_isize, local_osize, has_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = linear_forward(x, self.weight, self.bias)
+        y = linear_forward(
+            x,
+            self.weight,
+            self.bias,
+            weight_preconverted=(self._weight_is_trsp1 or self._weight_is_pnm),
+        )
         if self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y
@@ -136,7 +160,12 @@ class LinearRowParallel(_LinearTPImpl):
         super().__init__(input_size, output_size, local_input_size, local_output_size, has_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = linear_forward(x, self.weight, self.bias)
+        y = linear_forward(
+            x,
+            self.weight,
+            self.bias,
+            weight_preconverted=(self._weight_is_trsp1 or self._weight_is_pnm),
+        )
         if self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y

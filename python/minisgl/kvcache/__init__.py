@@ -30,7 +30,22 @@ def create_kvcache_pool(
     page_size: int,
     dtype: torch.dtype,
     device: torch.device,
+    *,
+    use_zixia_5d: bool = False,
 ) -> BaseKVCachePool:
+    if use_zixia_5d:
+        from .zixia_pool import ZixiaKVCache
+
+        return ZixiaKVCache(
+            num_kv_heads=model_config.num_kv_heads,
+            num_pages=num_pages,
+            page_size=page_size,
+            num_layers=model_config.num_layers,
+            head_dim=model_config.head_dim,
+            device=device,
+            dtype=dtype,
+        )
+
     from .mha_pool import MHAKVCache  # TODO: support other variants (e.g. MLA)
 
     return MHAKVCache(
