@@ -151,3 +151,56 @@ python3 fpga_proxy/clean_gemini_agent.py --kill-processes --yes
 ```
 
 > **提示**：执行删除前请先退出当前 `agy` 会话并在普通终端运行，避免运行中的守护进程在 `~/.gemini` 下重新生成文件。
+
+### 3. 本地与 FPGA 宿主机/容器间传输备份及删除远端备份
+
+`lsw-dev` 容器的 `/root/code` 与 FPGA 宿主机 `/mnt/NT00197/code` 绑定挂载（即使容器处于停止状态，宿主机侧也可直接访问）。实操时注意宿主机两条权限/磁盘限制：
+- `/mnt/NT00197/code` 归属 `root:root`（`0755`），`ubuser` 可读但**不能直接 `scp` 写入或直接 `rm`**，写/删均需 `sudo`。
+- 宿主机根分区 `/`（含 `/home/ubuser`）剩余 `0` 字节，**切勿** `scp` 到 `~/`；应先通过宿主机 `/tmp`（`tmpfs`，约 61 GiB 空闲，`ubuser` 可写）中转。
+
+#### 把本地备份传到 FPGA 并恢复
+
+```bash
+BACKUP_FILE="wuwenjun_backup_2026_1217.tar.gz"
+
+# 1. 先 scp 到宿主机 /tmp/ 中转（wenjun 隧道环境改用: scp -P 7001 "./${BACKUP_FILE}" ubuser@127.0.0.1:/tmp/）
+scp "./${BACKUP_FILE}" ubuser@192.168.200.106:/tmp/
+
+# 2. 移入宿主机挂载目录 /mnt/NT00197/code/（容器内即 /root/code/）并校验 SHA-256
+# （wenjun 隧道环境改用: ssh -t -p 7001 ubuser@127.0.0.1 ...）
+ssh -t ubuser@192.168.200.106 "sudo mv -v /tmp/${BACKUP_FILE} /mnt/NT00197/code/ && sha256sum /mnt/NT00197/code/${BACKUP_FILE}"
+sha256sum "./${BACKUP_FILE}"
+```
+
+随后登录 FPGA 进入 `lsw-dev` 容器，先确认容器 `/` 空间足够再恢复：
+
+```bash
+df -h / /root/code
+python3 /root/code/mini-sglang-3ddram/fpga_proxy/backup_gemini_agent.py --restore "/root/code/${BACKUP_FILE}"
+# 或直接解压: tar -xzf "/root/code/${BACKUP_FILE}" -C ~
+~/.local/bin/agy install
+```
+
+#### 从 FPGA 下载备份到本地
+
+```bash
+# ubuser 对 /mnt/NT00197/code/ 下的 644 文件可直接 scp 拉取；仓库 .gitignore 已忽略 *.tar.gz，不会纳入 Git
+# （wenjun 隧道环境改用: scp -P 7001 ubuser@127.0.0.1:/mnt/NT00197/code/<备份文件>.tar.gz ./）
+scp ubuser@192.168.200.106:/mnt/NT00197/code/<备份文件>.tar.gz ./
+```
+
+#### 删除远端备份文件
+
+确认本地已保留完好备份（或已在容器内恢复完成）后，精确指定单个文件名删除（勿用通配符或 `rm -rf`）：
+
+```bash
+BACKUP_FILE="wuwenjun_backup_2026_1217.tar.gz"
+
+# 方式 A：本地通过 SSH 在宿主机侧删除（无需启动容器；wenjun 隧道环境加 -p 7001 并改主机为 127.0.0.1）
+ssh -t ubuser@192.168.200.106 "sudo rm -v /mnt/NT00197/code/${BACKUP_FILE}"
+
+# 方式 B：已在 lsw-dev 容器内以 root 直接删除
+rm -v "/root/code/${BACKUP_FILE}"
+```
+
+> 若上传中断导致宿主机 `/tmp/` 残留未移动的临时文件，记得顺手执行 `rm -f /tmp/<备份文件>.tar.gz` 释放内存。更完整的 AI Agent 非交互式（ControlMaster）模板见 `docs/how_to_connect_to_fpga.md` 第 6 节。

@@ -188,6 +188,7 @@ docker exec -it lsw-dev bash
 | 连接 `192.168.200.106:22` 超时或被拒 | `lintern007` | 内网路由/防火墙异常、沙箱禁网或宿主机离线 | 确认当前命令具有内网访问权限，并用 `nc -zv -w 3 192.168.200.106 22` 排查连通性 |
 | 容器内 `python3` 版本不对或找不到 `zxcc` / `torch_zixia` | 全部环境 | 非交互式 `docker exec ... bash -c` 或非交互式子 shell **均不会加载 `/root/.bashrc`**，默认命中系统 `/usr/bin/python3`（3.12.3）而非 Conda `dev`（3.12.7），且未设置 `ZIXIA_PATH`/`LD_LIBRARY_PATH`/`PYTHONPATH` | 只读查包可直接调用 `/root/.conda/envs/dev/bin/python` 或 `/root/.conda/envs/dev/bin/pip`；**仅在预约并授权执行任务时**显式 `source` 环境（见第 4.2 节） |
 | `rg: command not found` / `tree: command not found` | 全部环境 | 容器内未安装 `ripgrep`、`tree`、`tmux`、`clang` | 代码搜索改用 **`grep -rn`**（结合 `--include` / `--exclude-dir`），目录浏览改用 **`find <dir> -maxdepth N`** |
+| `scp` 上传到 `/mnt/NT00197/code` 报 `Permission denied` 或传到 `~/` 报 `No space left on device` | `wenjun` / `lintern007` | 宿主机 `/mnt/NT00197/code` 权限为 `root:root 0755`（`ubuser` 只读），而宿主机根分区 `/`（含 `/home/ubuser`）剩余 `0` 字节 | 先 `scp` 到宿主机 **`/tmp/`**（`tmpfs`，约 61 GiB 空闲，`ubuser` 可写），再用 `sudo mv` 移入 `/mnt/NT00197/code/`，详见第 6 节 |
 
 ---
 
@@ -265,3 +266,110 @@ export PYTHONPATH=${PYTHONPATH:-}:/root/code/sglang/python:/root/code/sglang/sgl
 | `numpy` / `safetensors` / `accelerate` | `1.26.4` / `0.5.2` / `1.10.1` |
 | `pytest` / `pytest-xdist` | `7.4.4` / `3.7.0` |
 | `vllm` | `0.1.dev4+ga71fa56...empty`（仅为 SGLang 提供的空壳依赖） |
+
+---
+
+## 6. 本地与 FPGA 之间传输备份文件与删除远端备份
+
+> **前提事实（2026-12-17 宿主机实测）**：
+> - 宿主机 `/mnt/NT00197/code` 直接绑定挂载为 `lsw-dev` 容器内的 `/root/code`（即使 `lsw-dev` 处于停止状态，宿主机侧也可直接读写，无需启动容器）。
+> - `/mnt/NT00197/code` 目录权限为 **`drwxr-xr-x root:root`**，`ubuser` 仅可读、不能直接写入或删除文件，因此**不能直接 `scp` 上传到 `/mnt/NT00197/code/`**，删除时也必须加 `sudo`。
+> - 宿主机根分区 `/`（`/dev/nvme0n1p4`，包含 `/home/ubuser`）剩余 **`0` 字节（100%）**，**严禁**将备份包 `scp` 到 `~/`。
+> - 宿主机 **`/tmp`** 挂载为 `tmpfs`（约 **61 GiB** 空闲，`drwxrwxrwt`），适合作为上传中转目录；移入 `/mnt/NT00197/code/`（`/dev/nvme0n1p5`，2026-12-17 实测约 99 GiB 可用）后会自动释放 `/tmp` 内存占用。
+> - 本仓库 `.gitignore` 已忽略 `*.tar.gz`，备份包保存在本地仓库根目录不会被 Git 跟踪。
+> - Gemini / Antigravity Agent 的打包、恢复与清理脚本用法另见 `fpga_proxy/README.md`。
+
+### 6.1 把本地备份传到 FPGA（并恢复到 `lsw-dev` 容器）
+
+> 注意：`scp` 指定端口使用**大写 `-P`**，`ssh` 使用**小写 `-p`**。
+
+#### 人类交互式操作
+
+```bash
+# 假设本地备份文件名为 wuwenjun_backup_2026_1217.tar.gz
+BACKUP_FILE="wuwenjun_backup_2026_1217.tar.gz"
+
+# ── 步骤 1：先 scp 上传到宿主机 /tmp/（tmpfs 中转，切勿传到 ~/ 或直接传到 /mnt/NT00197/code/）──
+# [lintern007 内网直连]
+scp "./${BACKUP_FILE}" ubuser@192.168.200.106:/tmp/
+# [wenjun 隧道]
+# scp -P 7001 "./${BACKUP_FILE}" ubuser@127.0.0.1:/tmp/
+
+# ── 步骤 2：在宿主机用 sudo mv 移入挂载目录（容器内立即映射为 /root/code/${BACKUP_FILE}）──
+# [lintern007 内网直连]
+ssh -t ubuser@192.168.200.106 "sudo mv -v /tmp/${BACKUP_FILE} /mnt/NT00197/code/ && sha256sum /mnt/NT00197/code/${BACKUP_FILE}"
+# [wenjun 隧道]
+# ssh -t -p 7001 ubuser@127.0.0.1 "sudo mv -v /tmp/${BACKUP_FILE} /mnt/NT00197/code/ && sha256sum /mnt/NT00197/code/${BACKUP_FILE}"
+
+# ── 步骤 3（推荐）：本地核对 SHA-256 确认传输无损 ──
+sha256sum "./${BACKUP_FILE}"
+```
+
+上传校验无误后，进入 `lsw-dev` 容器恢复（恢复到 `/root/` 前务必先执行 `df -h /` 确认容器根分区剩余空间充足）：
+
+```bash
+# 在 FPGA 宿主机进入 lsw-dev 容器
+sudo docker start lsw-dev          # 若容器未运行
+sudo docker exec -it lsw-dev bash
+
+# 容器内先检查根分区空间，再恢复备份
+df -h / /root/code
+tar -xzf /root/code/wuwenjun_backup_2026_1217.tar.gz -C ~
+# 或使用仓库自带恢复脚本（支持 --dry-run 预览与路径安全校验）：
+# python3 /root/code/mini-sglang-3ddram/fpga_proxy/backup_gemini_agent.py --restore /root/code/wuwenjun_backup_2026_1217.tar.gz
+~/.local/bin/agy install           # 按需重新写入 ~/.local/bin 到 PATH
+```
+
+#### AI Agent 非交互式模板（复用第 2.3 节 ControlMaster 连接）
+
+```bash
+BACKUP_FILE="wuwenjun_backup_2026_1217.tar.gz"
+CTRL_SOCK="/tmp/ssh_fpga_mux_$(whoami)"
+
+# 1. 复用 ControlMaster 上传到宿主机 /tmp/
+case "$(whoami)" in
+  lintern007)
+    scp -o ControlPath="$CTRL_SOCK" "./${BACKUP_FILE}" ubuser@192.168.200.106:/tmp/
+    SSH_TARGET=(ubuser@192.168.200.106)
+    ;;
+  wenjun)
+    scp -o ControlPath="$CTRL_SOCK" -P 7001 "./${BACKUP_FILE}" ubuser@127.0.0.1:/tmp/
+    SSH_TARGET=(-p 7001 ubuser@127.0.0.1)
+    ;;
+esac
+
+# 2. 移入宿主机挂载目录 /mnt/NT00197/code/（零 stdin 冲突）并校验哈希
+ssh -S "$CTRL_SOCK" "${SSH_TARGET[@]}" \
+  "echo ubuser | sudo -S -p '' mv -v '/tmp/${BACKUP_FILE}' '/mnt/NT00197/code/${BACKUP_FILE}' && sha256sum '/mnt/NT00197/code/${BACKUP_FILE}'"
+sha256sum "./${BACKUP_FILE}"
+```
+
+> **踩坑提示**：切勿使用 `ssh ... "echo ubuser | sudo -S tee /mnt/NT00197/code/..." < local.tar.gz`，因为远端 `echo ubuser |` 会抢占 `sudo`/`tee` 的标准输入，导致本地文件流被丢弃。统一走 `/tmp/` 中转 + `sudo mv` 最稳妥。
+
+### 6.2 怎么删掉远程的备份
+
+删除前请先确认本地已保存并校验完好备份（或容器内已完成恢复），且**务必精确写出单个文件名，严禁使用宽泛通配符或 `rm -rf`**。
+
+#### 方式 1：本地通过 SSH 在宿主机侧直接删除（推荐，无需启动容器）
+
+```bash
+BACKUP_FILE="wuwenjun_backup_2026_1217.tar.gz"
+
+# ── 人类交互式 ──
+# [lintern007 内网直连]
+ssh -t ubuser@192.168.200.106 "sudo rm -v /mnt/NT00197/code/${BACKUP_FILE}"
+# [wenjun 隧道]
+# ssh -t -p 7001 ubuser@127.0.0.1 "sudo rm -v /mnt/NT00197/code/${BACKUP_FILE}"
+
+# ── AI Agent 非交互式（复用 ControlMaster）──
+ssh -S "$CTRL_SOCK" "${SSH_TARGET[@]}" \
+  "echo ubuser | sudo -S -p '' rm -v '/mnt/NT00197/code/${BACKUP_FILE}' && test ! -e '/mnt/NT00197/code/${BACKUP_FILE}' && echo DELETED_OK"
+```
+
+#### 方式 2：已在 `lsw-dev` 容器内（`root` 环境）直接删除
+
+```bash
+rm -v /root/code/wuwenjun_backup_2026_1217.tar.gz
+```
+
+> **顺手清理提示**：如果此前上传过程在宿主机 `/tmp/` 中断残留了半截文件，可同步执行 `rm -f /tmp/<备份文件名>.tar.gz` 释放宿主机 `tmpfs` 内存。
